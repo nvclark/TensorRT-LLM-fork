@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,6 +24,7 @@ import pytest
 
 __extra_import_path__ = ["~/jenkins/scripts/cbts"]
 from cbts.command import dryrun
+from cbts.command.coverage.selection import artifact
 from cbts.command.native_common import native_impact_lines, native_inputs
 from cbts.coverage.collection.compact_db import merge_databases, write_leaf_database
 from cbts.coverage.collection.compiled_ops import (
@@ -612,3 +614,24 @@ def test_step5_selector_modes_borrowing_and_unchanged_no_row(
     recs, man = native_inputs(coverage_db=db_path)
     assert man == tmp_path / "native_prebuilt_imports.json"
     assert recs == [tmp_path / "native_build_record_x86_64.json"]
+
+
+def test_post5_artifact_native_inputs_and_groovy_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    groovy_text = (_REPO_ROOT / "jenkins/L0_MergeRequest.groovy").read_text(encoding="utf-8")
+    assert re.search(r'def\s+CBTS_NATIVE_MODE\s*=\s*"off"', groovy_text)
+
+    monkeypatch.setattr(
+        artifact,
+        "_fetch_build_artifact",
+        lambda rel: (
+            b'{"format": 3}'
+            if rel.endswith("native_prebuilt_imports.json")
+            else b'{"format": 2, "arch": "x86_64"}'
+        ),
+    )
+    out_dir = tmp_path / "saved_inputs"
+    saved = artifact.save_native_inputs(str(out_dir), 3063)
+    assert saved["native_prebuilt_imports.json"] == 3063
+    assert (out_dir / "native_prebuilt_imports.json").is_file()
