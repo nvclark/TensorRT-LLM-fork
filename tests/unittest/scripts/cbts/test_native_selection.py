@@ -15,6 +15,10 @@
 
 from __future__ import annotations
 
+import os
+import re
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -719,3 +723,38 @@ def test_step5_end_to_end_selector_borrowing_slot_a_and_witness(tmp_path: Path) 
         }
     )
     assert nf["s_native_status"] == "mapped" and nf["l_native_impacted_cases"] == 1
+
+
+def test_post5_groovy_native_mode_switch_and_needed_diffs() -> None:
+    groovy = (_REPO_ROOT / "jenkins/L0_MergeRequest.groovy").read_text(encoding="utf-8")
+    assert re.search(r'@Field\s*\n\s*def\s+CBTS_NATIVE_MODE\s*=\s*"off"', groovy)
+    assert "--list-needed-diffs${nativeArgs}" in groovy
+    assert "python3 -m cbts.command main cbts_input.json${nativeArgs}" in groovy
+
+    env = dict(os.environ, PYTHONPATH=str(_REPO_ROOT / "jenkins/scripts/cbts"))
+    off_out = subprocess.run(
+        [sys.executable, "-B", "-m", "cbts.command", "main", "--list-needed-diffs"],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env,
+    ).stdout.splitlines()
+    en_out = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            "cbts.command",
+            "main",
+            "--list-needed-diffs",
+            "--native-mode",
+            "enabled",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env,
+    ).stdout.splitlines()
+    assert "cpp/**/*" not in off_out
+    assert "cpp/**/*" in en_out
+    assert "tensorrt_llm/_torch/**/csrc/**/*" in en_out

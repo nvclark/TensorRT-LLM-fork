@@ -227,6 +227,10 @@ def INFRA_DRY_RUN = "infra_dry_run"
 // CBTS per-test coverage is limited to the official post-merge pipeline.
 @Field
 def ENABLE_CBTS_COVERAGE = true
+// Version-controlled rollout switch for CBTS Native C/C++/CUDA selection, passed to
+// `cbts.command main --native-mode` ("off" | "enabled" | "enhanced"; see SELECTION_NATIVE.md).
+@Field
+def CBTS_NATIVE_MODE = "off"
 // Version-controlled Tier 2 application policy. Coverage decisions are evaluated
 // for every eligible PR, but only these authors receive coverage-based narrowing.
 // Keep the policy in the infra-owned Groovy boundary so rollout requires infra review.
@@ -1416,10 +1420,12 @@ def getCbtsResult(pipeline, testFilter, globalVars)
             return null
         }
         def coveragePilotEligible = false
+        def nativeArgs = CBTS_NATIVE_MODE == "off" ? "" : " --native-mode ${CBTS_NATIVE_MODE}"
+        def selectionLimit = CBTS_NATIVE_MODE == "off" ? "" : "timeout 600 "
         // Ask Python which file patterns need diffs, fetch them.
         def patternsOut = sh(
             script: "cd ${LLM_ROOT} && PYTHONPATH=jenkins/scripts/cbts " +
-                    "python3 -m cbts.command main --list-needed-diffs",
+                    "python3 -m cbts.command main --list-needed-diffs${nativeArgs}",
             returnStdout: true,
         ).trim()
         def needsDiffFor = patternsOut ? patternsOut.readLines().collect { it.trim() }.findAll { it } : []
@@ -1444,7 +1450,7 @@ def getCbtsResult(pipeline, testFilter, globalVars)
         writeFile file: inputPath, text: inputJson
 
         def mainCmd = "cd ${LLM_ROOT} && PYTHONPATH=jenkins/scripts/cbts " +
-                      "python3 -m cbts.command main cbts_input.json"
+                      "${selectionLimit}python3 -m cbts.command main cbts_input.json${nativeArgs}"
         def output = sh(script: mainCmd, returnStdout: true)
         def result = _cbtsParseSelectionResult(output)
 
