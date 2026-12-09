@@ -14,6 +14,7 @@ for the overall CBTS architecture.
 | `python_formatting.py` | `PythonFormattingRule` | `noop` | Python files with verified equivalent complete ASTs and unchanged comments |
 | `waives.py` | `WaivesRule` | `waiveonly` | `tests/integration/test_lists/waives.txt` |
 | `tests_def.py` | `TestsDefRule` | `testdefonly` | `tests/**/*` (any file under tests/) |
+| `cpp_tests.py` | `CppTestsRule` | `cpptestsonly` / `noop` | `cpp/tests/**` (excl. docs and out-of-scope metadata) → matching `cpp/test_unit_tests.py` and `cpp/test_multi_gpu.py` entries |
 | `test_list.py` | `TestListRule` | `testlistonly` | `tests/integration/test_lists/test-db/*.yml` |
 | `visual_gen.py` | `VisualGenRule` | `visualgenonly` | `examples/visual_gen/**`, `scripts/visualgen_eval/**`, `tensorrt_llm/_torch/visual_gen/**`, `tensorrt_llm/media/**`, `tensorrt_llm/visual_gen/**` (each excl. docs), the exact VisualGen serve schema, `cpp/cmake/modules/modeling_v2.cmake` and `cpp/tensorrt_llm/modeling_v2/common/familyLibrary.version` |
 | `spec_dec.py` | `SpecDecRule` | `specdeconly` | `tensorrt_llm/_torch/speculative/**`, `tensorrt_llm/models/{eagle,medusa,redrafter}/**`, `examples/{eagle,medusa,redrafter,draft_target_model,ngram}/**`, `examples/llm-api/llm_speculative_decoding.py` (each excl. docs) |
@@ -76,6 +77,33 @@ expressions, and explicit `__doc__` assignments are executable changes. This
 policy treats recognized literal docstring edits as low-risk documentation;
 it does not infer a complete graph of runtime docstring consumers.
 
+
+## CppTestsRule
+
+Claims C++ GoogleTest files under `cpp/tests/**`, excluding paths matched by
+`is_out_of_scope` or `is_docs_path`. Product libraries do not link against
+`cpp/tests/`, and `Build.groovy` builds `--extra-make-targets google-tests`
+upstream.
+
+- `cpp/tests/unit_tests/{common,runtime,thop}/**` maps to
+  `cpp/test_unit_tests.py::test_unit_tests[<group>-*]`.
+- `cpp/tests/unit_tests/executor/bounce/**` and `executor/CMakeLists.txt`
+  select both `executor-*` and `executor_bounce-*`; other `executor/*` paths
+  select `executor-*`.
+- `cpp/tests/unit_tests/batch_manager/**` selects `batch_manager-*`; touching
+  `batch_manager/CMakeLists.txt` or `kvCacheManagerV2PoisonCheck.cpp` also
+  selects `cpp/test_multi_gpu.py::test_kv_cache_manager_v2_numa`.
+- `cpp/tests/unit_tests/kernels/**` selects `kernels-*`, plus the dedicated
+  standalone functions in `cpp/test_unit_tests.py` when their sources or
+  `CMakeLists.txt` change.
+- `cpp/tests/unit_tests/multi_gpu/**` maps each wrapped multi-GPU test source
+  to its function in `cpp/test_multi_gpu.py`, and shared/unknown paths to the
+  whole `cpp/test_multi_gpu.py` wrapper.
+- Shared top-level paths (`cpp/tests/CMakeLists.txt`,
+  `InstallCppTestBundle.cmake.in`, `unit_tests/CMakeLists.txt`, `resources/**`)
+  select both `cpp/test_unit_tests.py` and `cpp/test_multi_gpu.py`.
+- When matched YAML blocks belong exclusively to `post_merge` (or no L0 entry
+  wraps the gtest binary), pre-merge selection emits `scope=noop`.
 
 ## WaivesRule
 
@@ -611,7 +639,8 @@ The existing subtree exemptions also remain:
   consumer.
 - `tests/integration/defs/.test_durations` — pytest-split timing cache.
 - `tests/integration/defs/agg_unit_mem_df.csv` — worker parallelism metadata.
-- `tests/microbenchmarks/` — benchmarking scripts, no L0 stage.
+- `tests/microbenchmarks/` and `cpp/micro_benchmarks/` — benchmarking scripts
+  and targets compiled in build, no L0 stage.
 - `jenkins/scripts/cbts/` — selection infrastructure.
 
 Image extensions (`.png`, `.jpg`, `.jpeg`, `.gif`, `.svg`, `.webp`) are
