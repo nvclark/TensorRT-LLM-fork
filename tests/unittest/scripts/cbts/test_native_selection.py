@@ -31,11 +31,14 @@ from cbts.coverage.selection.native_boxes import (
     TemplateSite,
     ToolFile,
 )
+from cbts.coverage.selection.native_bridge import PythonBridge
 from cbts.coverage.selection.native_change_analysis import (
     EXTERN_C,
+    NANOBIND,
     SEED_FUNCTION,
     SEED_MACRO,
     SEED_TYPE,
+    TORCH_CLASS,
     TORCH_OP,
     BindingEntry,
     check_nanobind_submodules,
@@ -461,3 +464,94 @@ def test_step3_reverse_reach_aliases_dead_code_and_mv2_escape(tmp_path: Path) ->
     mv_reach = idx_en.reach(idx_en.file_change_facts(mv_path, mv_diff).facts)
     assert mv_reach.category == "native_unreachable"
     assert "escapes" in mv_reach.limitation
+
+
+def test_step4_python_bridge_ops_classes_and_tool_files(tmp_path: Path) -> None:
+    files = {
+        "tensorrt_llm/_torch/compilation/utils.py": (
+            "import torch\n"
+            "def inplace_info():\n"
+            "    return {torch.ops.trtllm.my_op.default: {1: 'x'}}\n"
+        ),
+        "tensorrt_llm/_torch/caller.py": (
+            "import torch\n"
+            "from torch.library import register_fake\n"
+            "@register_fake('trtllm::my_op')\n"
+            "def _fake(x): return x\n"
+            "def invoke(x):\n"
+            "    if x is torch.ops.trtllm.my_op.default:\n"
+            "        return x\n"
+            "    return torch.ops.trtllm.my_op(x)\n"
+        ),
+        "tensorrt_llm/_torch/entry_mod.py": (
+            "from tensorrt_llm._torch import caller as cmod\ndef top(x): return cmod.invoke(x)\n"
+        ),
+        "tensorrt_llm/_torch/holder.py": (
+            "import torch\n"
+            "class Wrapper:\n"
+            "    def __init__(self):\n"
+            "        self.engine = torch.classes.trtllm.MyEngine()\n"
+            "    def go(self):\n"
+            "        return self.engine.advance()\n"
+            "def unrelated(other):\n"
+            "    return other.advance()\n"
+        ),
+        "tensorrt_llm/nb_user.py": (
+            "from tensorrt_llm.bindings.executor import MyConfig\n"
+            "def make_cfg(): return MyConfig()\n"
+        ),
+        "tests/unittest/_torch/helpers/sub_helper.py": (
+            "import torch\ndef run_op(x): return torch.ops.trtllm.my_op(x)\n"
+        ),
+        "tests/unittest/_torch/helpers/mid_helper.py": "from _torch.helpers.sub_helper import run_op\n",
+        "tests/unittest/_torch/test_my_op.py": (
+            "import torch\n"
+            "from _torch.helpers.mid_helper import run_op\n"
+            "def test_schema():\n"
+            "    return [s for s in torch._C._jit_get_all_schemas()]\n"
+            "def test_call(x):\n"
+            "    return run_op(x)\n"
+        ),
+    }
+    for rel, txt in files.items():
+        full = tmp_path / rel
+        full.parent.mkdir(parents=True, exist_ok=True)
+        full.write_text(txt, encoding="utf-8")
+
+    br_en = PythonBridge(tmp_path, exclude_untyped=False, members_by_class=False)
+    op_entry = BindingEntry(TORCH_OP, "trtllm", "", "my_op")
+    op_res = br_en.resolve([op_entry])
+    assert not op_res.limitation
+    kinds_by_loc = {(r.path, r.line): r.kind for r in op_res.consumers}
+    assert kinds_by_loc[("tensorrt_llm/_torch/compilation/utils.py", 3)] == "registration"
+    assert kinds_by_loc[("tensorrt_llm/_torch/caller.py", 6)] == "registration"
+    assert kinds_by_loc[("tensorrt_llm/_torch/caller.py", 8)] == "call"
+    assert op_res.listing_test_paths[op_entry] == {"tests/unittest/_torch/test_my_op.py"}
+
+    # Transitive ToolFile resolution across pytest-root-stripped imports
+    tool_boxes = [b for b in op_res.fallbacks.ordered() if isinstance(b, ToolFile)]
+    assert len(tool_boxes) == 1
+    assert br_en.tool_tests(tool_boxes[0], op_res) == {"tests/unittest/_torch/test_my_op.py"}
+    assert not op_res.limitation
+
+    # Cross-file callers via mod.load_attrs (`cmod.invoke`)
+    assert br_en.cross_file_callers_of("tensorrt_llm/_torch/caller.py", {"invoke"}) == [
+        ("tensorrt_llm/_torch/entry_mod.py", {2}, {"top"})
+    ]
+
+    # TORCH_CLASS: enabled keeps untyped `other.advance()`, enhanced excludes it via `held` + BoundClass
+    adv_entry = BindingEntry(TORCH_CLASS, "trtllm", "MyEngine", "advance")
+    assert len(br_en.resolve([adv_entry]).consumers) == 2
+    br_eh = PythonBridge(tmp_path, exclude_untyped=True, members_by_class=True)
+    eh_adv = br_eh.resolve([adv_entry])
+    assert [r.line for r in eh_adv.consumers] == [6]
+
+    run_entry = BindingEntry(TORCH_CLASS, "trtllm", "MyEngine", "run")
+    assert br_en.resolve([run_entry]).category == "native_member_too_generic"
+    eh_run = br_eh.resolve([run_entry])
+    assert not eh_run.limitation
+    assert BoundClass("trtllm.MyEngine") in eh_run.fallbacks.ordered()
+
+    # NANOBIND class resolution
+    nb_res = br_en.resolve([BindingEntry(NANOBIND, "executor", "MyConfig", "")])
+    assert [r.path for r in nb_res.consumers] == ["tensorrt_llm/nb_user.py"]
