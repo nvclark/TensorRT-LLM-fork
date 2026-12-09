@@ -31,6 +31,17 @@ from cbts.coverage.selection.native_boxes import (
     TemplateSite,
     ToolFile,
 )
+from cbts.coverage.selection.native_change_analysis import (
+    EXTERN_C,
+    SEED_FUNCTION,
+    SEED_MACRO,
+    SEED_TYPE,
+    TORCH_OP,
+    BindingEntry,
+    check_nanobind_submodules,
+    decompose_native_diff,
+    parse_cpp,
+)
 from cbts.coverage.selection.native_modeling_v2 import (
     SHARED,
     Mv2Owner,
@@ -39,6 +50,7 @@ from cbts.coverage.selection.native_modeling_v2 import (
     native_owner,
     python_owner,
 )
+from cbts.coverage.selection.native_scopes import is_digit_separator, split_items
 from cbts.coverage.selection.python_change_analysis import (
     deferred_lines,
     import_time_qualnames,
@@ -159,3 +171,133 @@ def test_pre1_python_ast_queries_and_receivers() -> None:
     assert ri.classify("tensorrt_llm/loc.py", call_attr.value) == {
         "pymethod:tensorrt_llm/loc.py:Local"
     }
+
+
+def _single_file_diff(path: str, pre: str, post: str) -> str:
+    import difflib
+
+    return "".join(
+        difflib.unified_diff(
+            pre.splitlines(keepends=True),
+            post.splitlines(keepends=True),
+            fromfile=f"a/{path}",
+            tofile=f"b/{path}",
+        )
+    )
+
+
+def test_step1_scopes_and_header_aliases() -> None:
+    lit = "0x1'abc'def"
+    assert is_digit_separator(lit, 3)
+    assert is_digit_separator(lit, 7)
+    assert not is_digit_separator("'a'", 0)
+    bases = split_items("BaseAllocator<MemoryPool<TAllocator>, TAllocator::kMemoryType, false>")
+    assert len(bases) == 1
+
+    cf = parse_cpp(
+        "void run(int s) {\n"
+        "  switch (s) { case c10::ScalarType::BFloat16: break; }\n"
+        "  std::shared_ptr<kernels::CutlassMoeFCRunnerInterface> runner;\n"
+        "  const MyWorker* __restrict__ w = nullptr;\n"
+        "}\n",
+        path="cpp/tensorrt_llm/kernels/k.cpp",
+    )
+    assert cf.scope_index.local_type_at(3, "BFloat16") is None
+    assert cf.scope_index.local_type_at(3, "runner") == "CutlassMoeFCRunnerInterface"
+    assert cf.scope_index.local_type_at(4, "w") == "MyWorker"
+
+    hdr = "using AliasA = int;\ntypedef int (*FnPtr)(int);\ntypedef struct { int x; } Box;\n"
+    hdr_cf = parse_cpp(hdr, path="cpp/include/tensorrt_llm/a.h")
+    by_name = {r.name: r for r in hdr_cf.regions}
+    for name in ("AliasA", "FnPtr", "Box"):
+        assert by_name[name].kind == SEED_TYPE
+        assert by_name[name].no_linkage is True
+        assert by_name[name].internal is False
+
+    tu_cf = parse_cpp("using LocalAlias = int;\n", path="cpp/tensorrt_llm/a.cpp")
+    assert tu_cf.regions[0].internal is True
+    assert tu_cf.regions[0].no_linkage is True
+
+
+def test_step1_register_operators_and_strict_torch_library() -> None:
+    src = (
+        "static auto reg = torch::RegisterOperators(\n"
+        '    "trtllm::op_one", &op_one)\n'
+        '    .op(torch::RegisterOperators::options().schema("trtllm::op_two(Tensor x) -> Tensor"));\n'
+        'extern "C" void c_entry(int x) {}\n'
+    )
+    cf = parse_cpp(src, path="cpp/tensorrt_llm/thop/op.cpp")
+    assert cf.statements[0].entries() == {
+        BindingEntry(TORCH_OP, "trtllm", "", "op_one"),
+        BindingEntry(TORCH_OP, "trtllm", "", "op_two"),
+    }
+    assert any(r.name == "c_entry" and r.extern_c for r in cf.regions)
+
+    # Verify all real repository RegisterOperators files parse cleanly without unparsed_binding
+    for rel in (
+        "cpp/tensorrt_llm/thop/weightOnlyQuantOp.cpp",
+        "cpp/tensorrt_llm/thop/fp4Op.cpp",
+        "cpp/tensorrt_llm/thop/fp8Op.cpp",
+    ):
+        real_cf = parse_cpp((_REPO_ROOT / rel).read_text(encoding="utf-8"), path=rel)
+        assert not real_cf.limitation
+        assert not any(r.kind == "unparsed_binding" for r in real_cf.regions)
+        assert real_cf.statements
+
+    # Dynamic TORCH_LIBRARY statement fails closed
+    pre = "TORCH_LIBRARY(trtllm, m) {\n  m.def(dynamic_schema(), &fn);\n}\n"
+    post = "TORCH_LIBRARY(trtllm, m) {\n  m.def(dynamic_schema(1), &fn);\n}\n"
+    facts = decompose_native_diff(
+        "cpp/tensorrt_llm/thop/dyn.cpp",
+        post,
+        _single_file_diff("cpp/tensorrt_llm/thop/dyn.cpp", pre, post),
+    )
+    assert facts.category == "native_unattributed"
+
+
+def test_step1_diff_decomposition_and_nanobind_contract() -> None:
+    assert check_nanobind_submodules(_REPO_ROOT) is None
+
+    # Same-line multi-function attribution
+    p = "cpp/tensorrt_llm/common/u.h"
+    pre = "inline int f() { return 1; } inline int g() { return 2; }\n"
+    post = "inline int f() { return 1; } inline int g() { return 3; }\n"
+    facts = decompose_native_diff(p, post, _single_file_diff(p, pre, post))
+    assert {s.name for s in facts.seeds} == {"f", "g"}
+    assert all(s.kind == SEED_FUNCTION for s in facts.seeds)
+
+    # Line-shift sensitivity for __LINE__ even on comment insertion
+    p_ln = "cpp/tensorrt_llm/common/ln.cpp"
+    pre_ln = "int anchor() { return __LINE__; }\n"
+    post_ln = "// added comment\nint anchor() { return __LINE__; }\n"
+    f_ln = decompose_native_diff(p_ln, post_ln, _single_file_diff(p_ln, pre_ln, post_ln))
+    assert [s.name for s in f_ln.seeds] == ["anchor"]
+
+    # Continued #define and std_includes_noop vs #pragma pack decline
+    p_inc = "cpp/tensorrt_llm/common/inc.h"
+    pre_inc = "#pragma once\nint keep() { return 1; }\n"
+    post_inc = "#pragma once\n#include <vector>\n#define \\\n  MY_MAC 1\nint keep() { return 1; }\n"
+    f_inc = decompose_native_diff(
+        p_inc, post_inc, _single_file_diff(p_inc, pre_inc, post_inc), std_includes_noop=True
+    )
+    assert not f_inc.include_changes
+    assert [s.name for s in f_inc.seeds if s.kind == SEED_MACRO] == ["MY_MAC"]
+
+    p_pragma = "cpp/tensorrt_llm/common/pk.h"
+    f_pk = decompose_native_diff(
+        p_pragma,
+        "#pragma pack(push, 1)\nstruct S { int x; };\n",
+        _single_file_diff(
+            p_pragma, "struct S { int x; };\n", "#pragma pack(push, 1)\nstruct S { int x; };\n"
+        ),
+    )
+    assert f_pk.category == "native_preprocessor"
+
+    # CUDA #pragma unroll inside kernel attributes to enclosing kernel without declining
+    p_cu = "cpp/tensorrt_llm/kernels/unroll.cu"
+    pre_cu = "__global__ void kern() {\n  for (int i = 0; i < 4; ++i) {}\n}\n"
+    post_cu = "__global__ void kern() {\n  #pragma unroll\n  for (int i = 0; i < 4; ++i) {}\n}\n"
+    f_cu = decompose_native_diff(p_cu, post_cu, _single_file_diff(p_cu, pre_cu, post_cu))
+    assert not f_cu.limitation
+    assert [s.name for s in f_cu.seeds] == ["kern"]
+    assert EXTERN_C == "extern_c"
