@@ -13,7 +13,7 @@ run, based on what the PR changed. New rules are added in Python only.
 | Tier | Where | Basis |
 |---|---|---|
 | **1. Rules** | `cbts/rules/` | Path patterns and diffs. Each rule claims the files it understands and narrows to the blocks they affect. |
-| **2. Coverage** | `cbts/coverage/selection/`, `cbts/coverage/tier.py` | Runs only on what Tier 1 left unclaimed (the *residual*), and only when every residual file is Python with test-attributed records in the touch DB, subject to AST checks for shared pytest state. Maps changed lines to qualnames and removes entries no changed function reaches. Declines to the full run otherwise. See `cbts/coverage/selection/SELECTION.md`. |
+| **2. Coverage** | `cbts/coverage/selection/`, `cbts/coverage/tier.py` | Runs only on what Tier 1 left unclaimed (the *residual*), when every residual file is Python with test-attributed records in the touch DB (plus C/C++/CUDA sources when `--native-mode` is `enabled` or `enhanced`), subject to AST checks for shared pytest state. Maps changed lines to qualnames / binding entries and removes entries no changed symbol reaches. Declines to the full run otherwise. See `cbts/coverage/selection/SELECTION.md` and `SELECTION_NATIVE.md`. |
 
 The touch DB is produced by the post-merge collection under
 `cbts/coverage/collection/`; see `cbts/coverage/collection/COLLECTION.md`
@@ -127,12 +127,27 @@ jenkins/scripts/cbts/                  outer vendor dir — put on PYTHONPATH fo
 │   │   ├── tier.py        Tier 2 entry: applies the selector to the test-db YAMLs, classifies every candidate entry
 │   │   ├── selection/
 │   │   │   ├── SELECTION.md  how a decision is made: qualname concepts, decline gates, narrowing
+│   │   │   ├── SELECTION_NATIVE.md  five-step C/C++/CUDA native selection pipeline and mode contracts
 │   │   │   ├── selector.py   CoverageSelector.decide(): changed lines → qualnames → impacted / skippable per stage family
 │   │   │   ├── python_change_analysis.py  shared AST scopes, bindings, and local dependencies
+│   │   │   ├── python_receivers.py  lexical Python module scopes and receiver/holder classification
+│   │   │   ├── pytest_change_analysis.py  shared pytest fixture/hook decline guard
+│   │   │   ├── native_boxes.py  the eight 1+N fallback box types
+│   │   │   ├── native_modeling_v2.py  modeling_v2 owner and torch-op namespace helpers
+│   │   │   ├── native_scopes.py  C/C++ bracket matching, digit separators, and ScopeIndex
+│   │   │   ├── native_change_analysis.py  Step 1 C/C++ parsing, bindings, and diff decomposition
+│   │   │   ├── native_checkout.py  Step 2 static #include graph, Slot B facade, and git helpers
+│   │   │   ├── native_jit.py  Step 2 C++/CUDA runtime compilation models and contract check
+│   │   │   ├── native_python_jit.py  Step 2 Python cpp_extension/NVRTC compilation site discovery
+│   │   │   ├── native_generators.py  Step 2 Python C++ code-generator string and include analysis
+│   │   │   ├── native_reference_index.py  Step 3 reverse symbol-to-binding reachability and boxes
+│   │   │   ├── native_bridge.py  Step 4 Python binding-entry bridge and ToolFile resolution
+│   │   │   ├── native_selection.py  Step 5 TouchDB mapping, Slot A hook, and BorrowedCaptureDB
 │   │   │   └── touch_db.py   read-only accessor over cbts_touchmap.sqlite + the untrusted-capture signals
 │   │   └── collection/    post-merge collection that produces the touch DB (see its README / COLLECTION.md)
 │   └── command/           unified CLI, `python -m cbts.command ...`
 │       ├── main.py        `main` — CLI entry + Selector + SelectionResult + scope combine
+│       ├── native_common.py  shared JSON writer and NativeFileImpact formatting helpers
 │       ├── dryrun.py       `dryrun` — replay CBTS over historical commits → per-PR summary.txt + filtered YAMLs + INDEX.md (debug only)
 │       ├── report_decision.py  `report-decision` — post the decision (hit-stage count, case-level skip rate, fallback) to OpenSearch for CI-health monitoring
 │       └── coverage/
@@ -140,7 +155,8 @@ jenkins/scripts/cbts/                  outer vendor dir — put on PYTHONPATH fo
 │           ├── selection/
 │           │   ├── artifact.py `coverage selection artifact` — resolve and merge the x86/SBSA post-merge touch DBs
 │           │   ├── audit.py    `coverage selection audit` — report a touch DB's format, scale, untrusted rate and HEAD coverage gap
-│           │   └── explain.py  `coverage selection explain` — explain one commit's decision case by case (delegates to CoverageSelector)
+│           │   ├── explain.py  `coverage selection explain` — explain one commit's decision case by case (delegates to CoverageSelector)
+│           │   └── native_explain.py  `coverage selection native-explain` — explain native C/C++ selection or audit repo parsing
 │           └── collection/
 │               ├── pystart_report.py    `coverage collection pystart-report` — union leaf coverage DBs into the touch DB / report
 │               └── compact_touch_db.py  `coverage collection compact-touch-db` — one-shot compact-schema sizing spike (dev only)

@@ -446,3 +446,15 @@ so the decline rate is queryable per verdict rather than only readable in `s_rea
 Groovy filters stages by `affected_stages` and renders each stage's test list from
 `test_db_dir_override`; when that YAML is absent the stage falls back to the source test-db, i.e.
 runs in full.
+
+## 10. C/C++/CUDA native selection (`--native-mode`)
+
+By default (`--native-mode off`), any non-Python file left in the Tier-2 residual declines
+coverage selection. Passing `--native-mode enabled` (sound static analysis) or
+`--native-mode enhanced` (plus engineering extensions such as `BorrowedCaptureDB`,
+`UNCHANGED_SINCE_DB`, and leaf `CMakeDirectory` boxing) analyses changed C/C++/CUDA files under
+`cpp/` and `modeling_v2` `csrc/` through the five-step `1 + N` pipeline documented in
+`SELECTION_NATIVE.md` (`native_change_analysis.py` -> `native_checkout.py` ->
+`native_reference_index.py` -> `native_bridge.py` -> `native_selection.py`) and unions their
+impacted test cases with any Python residual files. Pure-Python PRs retain `--no-data-policy file`
+by default across all modes.

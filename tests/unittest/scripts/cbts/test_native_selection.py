@@ -16,10 +16,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 __extra_import_path__ = ["~/jenkins/scripts/cbts"]
+from cbts.blocks import Block, Stage
+from cbts.command.report_decision import _native_fields
 from cbts.coverage.collection.compact_db import merge_databases, write_leaf_database
 from cbts.coverage.selection.native_boxes import (
     BindingModule,
@@ -59,6 +62,14 @@ from cbts.coverage.selection.native_modeling_v2 import (
 from cbts.coverage.selection.native_python_jit import find_python_compile_sites
 from cbts.coverage.selection.native_reference_index import NativeReferenceIndex
 from cbts.coverage.selection.native_scopes import is_digit_separator, split_items
+from cbts.coverage.selection.native_selection import (
+    COMPILE_TRACED_ANCHOR,
+    NATIVE_ENABLED,
+    NATIVE_ENHANCED,
+    NATIVE_OFF,
+    BorrowedCaptureDB,
+    default_no_data_policy,
+)
 from cbts.coverage.selection.python_change_analysis import (
     deferred_lines,
     import_time_qualnames,
@@ -66,11 +77,14 @@ from cbts.coverage.selection.python_change_analysis import (
     qualname_source,
 )
 from cbts.coverage.selection.python_receivers import HOLE, Module, ReceiverIndex
+from cbts.coverage.selection.selector import CoverageSelector
 from cbts.coverage.selection.touch_db import (
     NATIVE_ENTRIES_CASE_SUFFIX,
     NATIVE_ENTRIES_FILE,
     TouchDB,
 )
+from cbts.coverage.tier import apply_coverage_tier
+from cbts.rules.base import PRInputs
 
 pytestmark = pytest.mark.cpu_only
 
@@ -555,3 +569,153 @@ def test_step4_python_bridge_ops_classes_and_tool_files(tmp_path: Path) -> None:
     # NANOBIND class resolution
     nb_res = br_en.resolve([BindingEntry(NANOBIND, "executor", "MyConfig", "")])
     assert [r.path for r in nb_res.consumers] == ["tensorrt_llm/nb_user.py"]
+
+
+def test_step5_end_to_end_selector_borrowing_slot_a_and_witness(tmp_path: Path) -> None:
+    # 1. Pure-Python default no_data_policy stays 'file' across off/enabled/enhanced
+    assert default_no_data_policy(NATIVE_OFF, analyzed_native=False) == "file"
+    assert default_no_data_policy(NATIVE_ENABLED, analyzed_native=False) == "file"
+    assert default_no_data_policy(NATIVE_ENHANCED, analyzed_native=False) == "file"
+    assert default_no_data_policy(NATIVE_ENABLED, analyzed_native=True) == "functions"
+    assert default_no_data_policy(NATIVE_ENHANCED, analyzed_native=True) == "functions"
+
+    repo = tmp_path / "repo"
+    files = {
+        "cpp/tensorrt_llm/thop/op.cpp": (
+            'void my_op() {}\nTORCH_LIBRARY_FRAGMENT(trtllm, m) { m.def("my_op", &my_op); }\n'
+        ),
+        "tensorrt_llm/mod.py": (
+            "import torch\n"
+            "def call_op():\n"
+            "    return torch.ops.trtllm.my_op()\n"
+            "def untouched():\n"
+            "    return 1\n"
+        ),
+    }
+    for rel, txt in files.items():
+        full = repo / rel
+        full.parent.mkdir(parents=True, exist_ok=True)
+        full.write_text(txt, encoding="utf-8")
+
+    # Build multi-stage TouchDB testing BorrowedCaptureDB same-backend/GPU-count lending
+    sentinel = "tensorrt_llm/w.py"
+    filler = {(sentinel, f"f{i}") for i in range(35)}
+    l_a10 = tmp_path / "a10.sqlite"
+    l_h100 = tmp_path / "h100.sqlite"
+    l_trt = tmp_path / "trt.sqlite"
+    l_4gpu = tmp_path / "4gpu.sqlite"
+    write_leaf_database(
+        l_a10,
+        stage="A10-PyTorch-1",
+        process_uid="u1",
+        touches={
+            "t.py::test_hit": {("tensorrt_llm/mod.py", "call_op"), COMPILE_TRACED_ANCHOR, *filler},
+            "t.py::test_safe": {("tensorrt_llm/mod.py", "untouched"), *filler},
+        },
+        outcomes={"t.py::test_hit": "passed", "t.py::test_safe": "passed"},
+    )
+    # H100-PyTorch-1 has <30 funcs (incomplete capture) -> borrows from A10-PyTorch-1!
+    write_leaf_database(
+        l_h100,
+        stage="H100-PyTorch-1",
+        process_uid="u2",
+        touches={"t.py::test_safe": {("tensorrt_llm/mod.py", "<module>")}},
+        outcomes={"t.py::test_safe": "passed"},
+    )
+    # A10-TRT-1 (different backend) and A10-PyTorch-4_GPUs-1 (different GPU count) must NOT borrow!
+    write_leaf_database(
+        l_trt,
+        stage="A10-TRT-1",
+        process_uid="u3",
+        touches={"t.py::test_safe": {("tensorrt_llm/mod.py", "<module>")}},
+        outcomes={"t.py::test_safe": "passed"},
+    )
+    write_leaf_database(
+        l_4gpu,
+        stage="A10-PyTorch-4_GPUs-1",
+        process_uid="u4",
+        touches={"t.py::test_safe": {("tensorrt_llm/mod.py", "<module>")}},
+        outcomes={"t.py::test_safe": "passed"},
+    )
+    merged_path = tmp_path / "merged.sqlite"
+    merge_databases([l_a10, l_h100, l_trt, l_4gpu], merged_path)
+    raw_db = TouchDB.open(merged_path)
+    bdb = BorrowedCaptureDB(raw_db, sentinel, (), 30, ())
+    untrusted_after = bdb.untrusted_tests(sentinel, (), 30, ())
+    assert "H100-PyTorch-1/t.py::test_safe" not in untrusted_after
+    assert "A10-TRT-1/t.py::test_safe" in untrusted_after
+    assert "A10-PyTorch-4_GPUs-1/t.py::test_safe" in untrusted_after
+
+    # End-to-end C++ narrowing in enabled mode
+    cpp_path = "cpp/tensorrt_llm/thop/op.cpp"
+    cpp_pre = "void my_op() { int old_v = 1; }\n" + files[cpp_path].splitlines()[1] + "\n"
+    cpp_diff = _single_file_diff(cpp_path, cpp_pre, files[cpp_path])
+    sel = CoverageSelector(raw_db, repo, worker_sentinel=sentinel, native_mode=NATIVE_ENABLED)
+    cov = sel.decide([cpp_path], {cpp_path: cpp_diff})
+    assert cov.ok
+    assert cov.skippable["A10-PyTorch"] == {"t.py::test_safe"}
+
+    # Pre-merge GPU witness check in apply_coverage_tier: Post-Merge-only witness declines library_load_changed
+    reg_pre = 'void my_op() {}\nTORCH_LIBRARY_FRAGMENT(trtllm, m) { m.def("other_op", &my_op); }\n'
+    reg_diff = _single_file_diff(cpp_path, reg_pre, files[cpp_path])
+    pm_leaf = tmp_path / "pm.sqlite"
+    write_leaf_database(
+        pm_leaf,
+        stage="A10-Post-Merge-1",
+        process_uid="upm",
+        touches={
+            "t.py::test_hit": {("tensorrt_llm/mod.py", "call_op"), COMPILE_TRACED_ANCHOR, *filler},
+            "t.py::test_safe": {("tensorrt_llm/mod.py", "untouched"), *filler},
+        },
+        outcomes={"t.py::test_hit": "passed", "t.py::test_safe": "passed"},
+    )
+    pm_only_path = tmp_path / "pm_only.sqlite"
+    merge_databases([pm_leaf], pm_only_path)
+    pm_db = TouchDB.open(pm_only_path)
+    pm_stage = Stage("A10-Post-Merge-1", "a10", "x86", 1, 1)
+    y_idx = SimpleNamespace(blocks=[Block("a10", 0, {}, ["t.py::test_hit", "t.py::test_safe"])])
+    pr_in = PRInputs(
+        changed_files=[cpp_path], diffs={cpp_path: reg_diff}, raw_diffs={cpp_path: reg_diff}
+    )
+    tier_pm, note_pm = apply_coverage_tier(
+        pr_in,
+        [],
+        set(),
+        {"A10-Post-Merge-1": pm_stage},
+        y_idx,
+        repo,
+        pm_db,
+        native_mode=NATIVE_ENABLED,
+    )
+    assert tier_pm is None and "native_library_load" in note_pm
+
+    # Slot A short-circuit + OpenSearch telemetry
+    slot_a_leaf = tmp_path / "slot_a.sqlite"
+    write_leaf_database(
+        slot_a_leaf,
+        stage="A10-PyTorch-1",
+        process_uid="usa",
+        touches={
+            "t.py::test_hit": {("tensorrt_llm/mod.py", "untouched"), *filler},
+            f"t.py::test_hit{NATIVE_ENTRIES_CASE_SUFFIX}": {
+                (NATIVE_ENTRIES_FILE, "torch_op:trtllm::my_op")
+            },
+            "t.py::test_safe": {("tensorrt_llm/mod.py", "untouched"), *filler},
+        },
+        outcomes={"t.py::test_hit": "passed", "t.py::test_safe": "passed"},
+    )
+    slot_a_merged = tmp_path / "slot_a_m.sqlite"
+    merge_databases([slot_a_leaf], slot_a_merged)
+    sa_sel = CoverageSelector(
+        TouchDB.open(slot_a_merged), repo, worker_sentinel=sentinel, native_mode=NATIVE_ENABLED
+    )
+    sa_cov = sa_sel.decide([cpp_path], {cpp_path: cpp_diff})
+    assert sa_cov.ok and sa_cov.skippable["A10-PyTorch"] == {"t.py::test_safe"}
+    nf = _native_fields(
+        {
+            "native_mode": "enabled",
+            "native_impact": [sa_cov.native_files[cpp_path].to_json()],
+            "native_impacted_cases": 1,
+        }
+    )
+    assert nf["s_native_status"] == "mapped" and nf["l_native_impacted_cases"] == 1
