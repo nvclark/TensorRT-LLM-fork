@@ -42,6 +42,9 @@ from cbts.coverage.selection.native_change_analysis import (
     decompose_native_diff,
     parse_cpp,
 )
+from cbts.coverage.selection.native_checkout import NativeCheckout
+from cbts.coverage.selection.native_generators import written_includes
+from cbts.coverage.selection.native_jit import check_jit_contract
 from cbts.coverage.selection.native_modeling_v2 import (
     SHARED,
     Mv2Owner,
@@ -50,6 +53,7 @@ from cbts.coverage.selection.native_modeling_v2 import (
     native_owner,
     python_owner,
 )
+from cbts.coverage.selection.native_python_jit import find_python_compile_sites
 from cbts.coverage.selection.native_scopes import is_digit_separator, split_items
 from cbts.coverage.selection.python_change_analysis import (
     deferred_lines,
@@ -301,3 +305,59 @@ def test_step1_diff_decomposition_and_nanobind_contract() -> None:
     assert not f_cu.limitation
     assert [s.name for s in f_cu.seeds] == ["kern"]
     assert EXTERN_C == "extern_c"
+
+
+def test_step2_checkout_include_graph_jit_and_generators(tmp_path: Path) -> None:
+    assert check_jit_contract(_REPO_ROOT) is None
+
+    # Live checkout generator view & configure_file resolution
+    live = NativeCheckout(_REPO_ROOT, enhanced=True)
+    assert not live.forced_includes
+    gen_script = "cpp/tensorrt_llm/kernels/cutlass_kernels/python/generate_kernels.py"
+    assert gen_script in live.generated.scripts
+    assert "scripts/generate_fmha_params.py" in live.generated.scripts
+    gview = live.generated_view(gen_script)
+    assert gview is not None and len(gview) > 0
+    assert live.resolve_include("", "tensorrt_llm/executor/version.h") == [
+        "cpp/cmake/templates/version.h"
+    ]
+
+    # Synthetic checkout Slot B facade + Python JIT discovery
+    files = {
+        "cpp/include/tensorrt_llm/base.h": "#pragma once\nint base_fn();\n",
+        "cpp/tensorrt_llm/mid.h": '#pragma once\n#include "tensorrt_llm/base.h"\nint mid_fn();\n',
+        "cpp/tensorrt_llm/leaf.cpp": '#include "mid.h"\nint leaf_fn() { return base_fn(); }\n',
+        "cpp/tensorrt_llm/lfs.h": "version https://git-lfs.github.com/spec/v1\noid sha256:"
+        + "0" * 64
+        + "\n",
+        "tensorrt_llm/jit_mod.py": (
+            "from torch.utils import cpp_extension\n"
+            "cpp_extension.load_inline('m', '#include <vector>\\n#include \"tensorrt_llm/base.h\"\\n')\n"
+        ),
+    }
+    for rel, txt in files.items():
+        full = tmp_path / rel
+        full.parent.mkdir(parents=True, exist_ok=True)
+        full.write_text(txt, encoding="utf-8")
+
+    co = NativeCheckout(tmp_path)
+    assert co.includers_of(["cpp/include/tensorrt_llm/base.h"]) == {
+        "cpp/include/tensorrt_llm/base.h",
+        "cpp/tensorrt_llm/mid.h",
+        "cpp/tensorrt_llm/leaf.cpp",
+    }
+    assert co.private_source("cpp/tensorrt_llm/leaf.cpp")
+    assert not co.private_source("cpp/tensorrt_llm/mid.h")
+    vis = co.visible_from(["cpp/include/tensorrt_llm/base.h"])
+    assert vis is not None and "cpp/tensorrt_llm/lfs.h" not in vis
+    # Unbounded grep includes unindexed LFS C++ sources for fail-closed safety
+    assert "cpp/tensorrt_llm/lfs.h" in co.git_grep(["base_fn"])["base_fn"]
+
+    sites = co.python_compilers_of("cpp/include/tensorrt_llm/base.h")
+    assert len(sites) == 1 and sites[0].bounded
+    assert find_python_compile_sites(
+        ["tensorrt_llm/jit_mod.py"], co.read, resolve_include=co.resolve_include
+    )
+    assert written_includes('f"#include \\"{hdr}\\""\nHEADER = "cutlass_type.h"\n') == [
+        ('"', "cutlass_type.h")
+    ]
