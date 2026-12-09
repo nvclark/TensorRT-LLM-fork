@@ -54,6 +54,7 @@ from cbts.coverage.selection.native_modeling_v2 import (
     python_owner,
 )
 from cbts.coverage.selection.native_python_jit import find_python_compile_sites
+from cbts.coverage.selection.native_reference_index import NativeReferenceIndex
 from cbts.coverage.selection.native_scopes import is_digit_separator, split_items
 from cbts.coverage.selection.python_change_analysis import (
     deferred_lines,
@@ -361,3 +362,102 @@ def test_step2_checkout_include_graph_jit_and_generators(tmp_path: Path) -> None
     assert written_includes('f"#include \\"{hdr}\\""\nHEADER = "cutlass_type.h"\n') == [
         ('"', "cutlass_type.h")
     ]
+
+
+def test_step3_reverse_reach_aliases_dead_code_and_mv2_escape(tmp_path: Path) -> None:
+    files = {
+        "cpp/include/tensorrt_llm/alias.h": (
+            "#pragma once\n"
+            "namespace tensorrt_llm {\n"
+            "using ComputeScalar = float;\n"
+            "void launch_kern(ComputeScalar x);\n"
+            "}\n"
+        ),
+        "cpp/tensorrt_llm/kernels/k.cu": (
+            '#include "tensorrt_llm/alias.h"\n'
+            "namespace tensorrt_llm {\n"
+            "static __device__ float dev_helper(float x) { return x + 1.0f; }\n"
+            "void launch_kern(ComputeScalar x) { (void)dev_helper(x); }\n"
+            "}\n"
+        ),
+        "cpp/tensorrt_llm/kernels/leaf/CMakeLists.txt": "add_library(leaf_k STATIC leaf.cu)\n",
+        "cpp/tensorrt_llm/kernels/leaf/leaf.cu": (
+            '#include "tensorrt_llm/alias.h"\n'
+            "namespace tensorrt_llm {\n"
+            "void unused_ext() {}\n"
+            "static void unused_static() {}\n"
+            "}\n"
+        ),
+        "cpp/tensorrt_llm/thop/myOp.cpp": (
+            '#include "tensorrt_llm/alias.h"\n'
+            "void my_op() { tensorrt_llm::launch_kern(1.0f); }\n"
+            'TORCH_LIBRARY_FRAGMENT(trtllm, m) { m.def("my_op", &my_op); }\n'
+        ),
+        "tensorrt_llm/_torch/modeling_v2/models/qwen/csrc/op.h": "#pragma once\nint mv2_ leaked();\n".replace(
+            "mv2_ leaked", "mv2_leaked"
+        ),
+        "cpp/tensorrt_llm/thop/escape.cpp": (
+            '#include "tensorrt_llm/_torch/modeling_v2/models/qwen/csrc/op.h"\n'
+            "int call_escape() { return mv2_leaked(); }\n"
+        ),
+    }
+    for rel, txt in files.items():
+        full = tmp_path / rel
+        full.parent.mkdir(parents=True, exist_ok=True)
+        full.write_text(txt, encoding="utf-8")
+
+    co = NativeCheckout(tmp_path)
+    idx_en = NativeReferenceIndex(co, enhanced=False)
+    idx_eh = NativeReferenceIndex(co, enhanced=True, std_includes_noop=True)
+
+    # 1. Header `using` alias propagates to includer and reaches TORCH_OP
+    h_path = "cpp/include/tensorrt_llm/alias.h"
+    h_pre = files[h_path].replace("using ComputeScalar = float;", "using ComputeScalar = double;")
+    h_fc = idx_en.file_change_facts(h_path, _single_file_diff(h_path, h_pre, files[h_path]))
+    h_reach = idx_en.reach(h_fc.facts)
+    assert not h_reach.limitation
+    assert h_reach.entries == {BindingEntry(TORCH_OP, "trtllm", "", "my_op")}
+
+    # 2. .cu static helper reaches TORCH_OP via kernel_only()
+    cu_path = "cpp/tensorrt_llm/kernels/k.cu"
+    cu_pre = files[cu_path].replace("x + 1.0f", "x + 2.0f")
+    cu_reach = idx_en.reach(
+        idx_en.file_change_facts(cu_path, _single_file_diff(cu_path, cu_pre, files[cu_path])).facts
+    )
+    assert cu_reach.kernel_only() == {BindingEntry(TORCH_OP, "trtllm", "", "my_op")}
+
+    # 3. Dead code: TU-private static allowed in enabled; external-linkage declines in enabled, allowed in enhanced
+    lf_path = "cpp/tensorrt_llm/kernels/leaf/leaf.cu"
+    lf_static_pre = files[lf_path].replace(
+        "static void unused_static() {}", "static void unused_static() { int a = 0; }"
+    )
+    r_st = idx_en.reach(
+        idx_en.file_change_facts(
+            lf_path, _single_file_diff(lf_path, lf_static_pre, files[lf_path])
+        ).facts
+    )
+    assert not r_st.limitation and {s.name for s in r_st.dead} == {"unused_static"}
+
+    lf_ext_pre = files[lf_path].replace("void unused_ext() {}", "void unused_ext() { int a = 0; }")
+    ext_diff = _single_file_diff(lf_path, lf_ext_pre, files[lf_path])
+    assert (
+        idx_en.reach(idx_en.file_change_facts(lf_path, ext_diff).facts).category
+        == "native_unreachable"
+    )
+    r_eh = idx_eh.reach(idx_eh.file_change_facts(lf_path, ext_diff).facts)
+    assert not r_eh.limitation and {s.name for s in r_eh.dead} == {"unused_ext"}
+
+    # 4. Leaf CMakeLists.txt declines in enabled, boxes into CMakeDirectory in enhanced
+    cm_path = "cpp/tensorrt_llm/kernels/leaf/CMakeLists.txt"
+    cm_diff = _single_file_diff(cm_path, "# old\nadd_library(leaf_k STATIC)\n", files[cm_path])
+    assert idx_en.file_change_facts(cm_path, cm_diff).facts.category == "native_unsupported_file"
+    cm_fc = idx_eh.file_change_facts(cm_path, cm_diff)
+    assert not cm_fc.facts.limitation
+    assert CMakeDirectory("cpp/tensorrt_llm/kernels/leaf") in cm_fc.facts.fallbacks.ordered()
+
+    # 5. Modeling v2 escape outside owner scope declines instead of silently boxing
+    mv_path = "tensorrt_llm/_torch/modeling_v2/models/qwen/csrc/op.h"
+    mv_diff = _single_file_diff(mv_path, "#pragma once\n", files[mv_path])
+    mv_reach = idx_en.reach(idx_en.file_change_facts(mv_path, mv_diff).facts)
+    assert mv_reach.category == "native_unreachable"
+    assert "escapes" in mv_reach.limitation
