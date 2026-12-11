@@ -137,7 +137,12 @@ def _resolve_pr(subject: str, sha: str) -> tuple[str, str]:
 
 
 def _run_cbts(
-    payload: dict, test_db: Path, groovy: Path, repo: Path, coverage_db: Optional[str] = None
+    payload: dict,
+    test_db: Path,
+    groovy: Path,
+    repo: Path,
+    coverage_db: Optional[str] = None,
+    native_mode: str = "off",
 ) -> dict:
     """Invoke `cbts.command main` as a subprocess against one payload and parse its decision JSON.
 
@@ -163,6 +168,8 @@ def _run_cbts(
     env = dict(os.environ, PYTHONPATH=str(CBTS_OUTER_DIR))
     if coverage_db:
         argv += ["--coverage-db", coverage_db]
+    if native_mode != "off":
+        argv += ["--native-mode", native_mode]
     try:
         res = subprocess.run(argv, capture_output=True, text=True, check=False, env=env)
     finally:
@@ -291,6 +298,7 @@ def _cbts_for_snapshot(
     diffs: dict[str, str],
     pr_dir: Path,
     coverage_db: Optional[str] = None,
+    native_mode: str = "off",
 ) -> dict:
     """Run CBTS against the tree at `tip_sha` over `files`/`diffs`.
 
@@ -309,7 +317,9 @@ def _cbts_for_snapshot(
             test_db = wt / TEST_DB_REL
             groovy = wt / GROOVY_REL
             shared_out = wt / "cbts_test_db"
-            result = _run_cbts(payload, test_db, groovy, wt, coverage_db)
+            result = _run_cbts(
+                payload, test_db, groovy, wt, coverage_db=coverage_db, native_mode=native_mode
+            )
             if shared_out.exists():
                 for yml in shared_out.glob("*.yml"):
                     shutil.copy2(yml, pr_dir / yml.name)
@@ -323,6 +333,7 @@ def _replay_one(
     sha: str,
     out_dir: Path,
     coverage_db: Optional[str] = None,
+    native_mode: str = "off",
 ) -> tuple[str, str, list[str], str, dict, bool]:
     subject = _git(repo, "log", "-1", "--pretty=%s", sha).stdout.strip()
     label, pr_url = _resolve_pr(subject, sha)
@@ -330,7 +341,9 @@ def _replay_one(
     tests_only = _is_tests_only(files)
     pr_dir = _prep_pr_dir(out_dir, label)
     diffs = {f: _file_diff(repo, sha, f) for f in files}
-    result = _cbts_for_snapshot(repo, sha, files, diffs, pr_dir, coverage_db)
+    result = _cbts_for_snapshot(
+        repo, sha, files, diffs, pr_dir, coverage_db=coverage_db, native_mode=native_mode
+    )
     (pr_dir / "summary.txt").write_text(
         _fmt_summary(pr_url, sha, subject, files, result, tests_only)
     )
@@ -342,6 +355,7 @@ def _replay_range(
     range_expr: str,
     out_dir: Path,
     coverage_db: Optional[str] = None,
+    native_mode: str = "off",
 ) -> tuple[str, str, list[str], str, dict, bool]:
     """Replay the cumulative diff of a git range as a single CBTS run.
 
@@ -360,7 +374,9 @@ def _replay_range(
     pr_url = f"range {range_expr} (base={base_disp}, tip={tip_sha[:8]})"
     pr_dir = _prep_pr_dir(out_dir, label)
     diffs = {f: _file_diff_range(repo, diff_arg, f) for f in files}
-    result = _cbts_for_snapshot(repo, tip_sha, files, diffs, pr_dir, coverage_db)
+    result = _cbts_for_snapshot(
+        repo, tip_sha, files, diffs, pr_dir, coverage_db=coverage_db, native_mode=native_mode
+    )
     (pr_dir / "summary.txt").write_text(
         _fmt_summary(pr_url, tip_sha, subject, files, result, tests_only)
     )
@@ -472,6 +488,12 @@ def _positive_int(ctx, param, value):
     default=None,
     help="path to cbts_touchmap.sqlite; enables the coverage tier (Tier 2) in `cbts.command main`",
 )
+@click.option(
+    "--native-mode",
+    type=click.Choice(["off", "enabled"]),
+    default="off",
+    help="forward --native-mode to `cbts.command main` (default: off)",
+)
 @click.option("--out", default="cbts_dryrun", help="output directory (default: cbts_dryrun)")
 @click.option(
     "--repo-root",
@@ -487,6 +509,7 @@ def main(
     shas_opt,
     range_expr,
     coverage_db,
+    native_mode,
     out,
     repo_root,
     keep_stale,
@@ -509,6 +532,7 @@ def main(
             out,
             repo_root,
             keep_stale,
+            native_mode=native_mode,
         )
     )
 
@@ -524,6 +548,7 @@ def _run(
     out,
     repo_root,
     keep_stale,
+    native_mode: str = "off",
 ) -> int:
     repo = Path(repo_root).resolve()
     if not (repo / GROOVY_REL).exists():
@@ -558,7 +583,7 @@ def _run(
     if range_expr:
         print(f"Replaying cumulative range: {range_expr}", file=sys.stderr)
         try:
-            row = _replay_range(repo, range_expr, out_dir, coverage_db)
+            row = _replay_range(repo, range_expr, out_dir, coverage_db, native_mode=native_mode)
         except subprocess.CalledProcessError as e:
             print(f"git error: {e.stderr.strip()}", file=sys.stderr)
             return 1
@@ -586,7 +611,7 @@ def _run(
             )
         for sha in shas:
             try:
-                row = _replay_one(repo, sha, out_dir, coverage_db)
+                row = _replay_one(repo, sha, out_dir, coverage_db, native_mode=native_mode)
             except subprocess.CalledProcessError as e:
                 print(f"  {sha[:8]}: git error: {e.stderr.strip()}", file=sys.stderr)
                 continue
