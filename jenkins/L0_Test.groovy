@@ -1955,8 +1955,12 @@ def getPytestBaseCommandLine(
     if (cbtsMode) {
         def cbtsDir = "${llmSrc}/jenkins/scripts/cbts"
         def cbtsInjectorsDir = "${cbtsDir}/cbts_injectors"
+        def cbtsCudaHookSo = "/tmp/cbts_native/libcbts_cuda_hook.so"
+        def cbtsTorchDispatchSo = "/tmp/cbts_native/_cbts_torch_dispatch.so"
         extraInternalEnv += " PYTHONPATH=${cbtsInjectorsDir}:${cbtsDir}:\${PYTHONPATH:-}"
         extraInternalEnv += " CBTS_COVERAGE_CONFIG=${coverageConfigFile}"
+        extraInternalEnv += " CBTS_TORCH_DISPATCH_SO=${cbtsTorchDispatchSo}"
+        extraInternalEnv += " LD_PRELOAD=${cbtsCudaHookSo}\${LD_PRELOAD:+:\$LD_PRELOAD}"
         // Names the stage the coverage is attributed to, and tells sitecustomize.py what this
         // process is. sitecustomize.py consumes the role, so the pool workers and servers this
         // pytest spawns start unlabelled and are treated as product processes.
@@ -6219,7 +6223,9 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
         if (isCbtsStage(stageName)) {
             // K8s runner knows TRTLLM_WHL_PATH here, so all placeholders are substituted at controller time (no worker-side sed).
             sh """
-                mkdir -p ${WORKSPACE}/${stageName}
+                mkdir -p ${WORKSPACE}/${stageName} /tmp/cbts_native
+                PYTHONPATH=${llmSrc}/jenkins/scripts/cbts python3 -c 'from cbts.coverage.collection.native_runtime import build_cuda_preload_hook; build_cuda_preload_hook("/tmp/cbts_native/libcbts_cuda_hook.so")' || true
+                PYTHONPATH=${llmSrc}/jenkins/scripts/cbts python3 -c 'from cbts.coverage.collection.native_runtime import build_torch_dispatch_hook; build_torch_dispatch_hook("/tmp/cbts_native/_cbts_torch_dispatch.so")' || true
                 cp ${llmSrc}/jenkins/scripts/cbts/cbts/coverage/collection/coveragerc.template ${coverageConfigFile}
                 sed -i \\
                     -e 's|@TRTLLM_WHEEL_PATH@|${TRTLLM_WHL_PATH}|g' \\
