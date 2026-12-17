@@ -93,6 +93,25 @@ else
     sleep 30
 fi
 
+# Non-CBTS stages have an empty rcfile. Resolve the image's preload entries on the worker.
+if [ -s "${coverageConfigFile:-}" ]; then
+    _cbts_expected_commit="${gitlabCommit:-${GIT_COMMIT:-}}"
+    if [ -z "$_cbts_expected_commit" ] && [ -e "$llmSrcNode/.git" ]; then
+        _cbts_expected_commit=$(git -C "$llmSrcNode" rev-parse HEAD 2>/dev/null || true)
+    fi
+    export CBTS_REQUIRE_EXPECTED_COMMIT=1
+    export CBTS_EXPECTED_COMMIT="$_cbts_expected_commit"
+    while IFS= read -r entry; do
+        case "$entry" in
+            LD_PRELOAD=*|CBTS_TORCH_DISPATCH_SO=*) export "$entry" ;;
+        esac
+    done < <(
+        CBTS_REQUIRE_EXPECTED_COMMIT=1 CBTS_EXPECTED_COMMIT="$_cbts_expected_commit" \
+        PYTHONPATH="$llmSrcNode/jenkins/scripts/cbts${PYTHONPATH:+:$PYTHONPATH}" \
+            python3 -m cbts.coverage.collection.native_runtime "$llmSrcNode" || true
+    )
+fi
+
 # Library path + UCX/PMIx fixups shared with the disagg cache-transceiver
 # precheck (slurm_precheck_run.sh) -- keeping them in one place guarantees the
 # precheck observes the same network environment as the real test steps.
