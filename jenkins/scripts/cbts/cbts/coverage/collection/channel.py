@@ -48,6 +48,7 @@ import os
 import selectors
 import shutil
 import socket
+import stat
 import sys
 import tempfile
 import threading
@@ -179,6 +180,21 @@ _DEFAULT_JOIN_TIMEOUT = 2.0
 _SEND_TIMEOUT = 2.0
 
 
+def _unix_sock_op(op: Callable[[str], object], address: str) -> None:
+    """Execute `bind`/`connect` on `address`, routing over `/proc/self/fd` if >103 bytes."""
+    if len(os.fsencode(address)) >= 104 and os.path.isdir("/proc/self/fd"):
+        parent = os.path.dirname(os.path.abspath(address)) or "."
+        base = os.path.basename(address)
+        if base and os.path.isdir(parent):
+            dir_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                op(f"/proc/self/fd/{dir_fd}/{base}")
+                return
+            finally:
+                os.close(dir_fd)
+    op(address)
+
+
 def default_address() -> str:
     """A fresh address for a producer in this process."""
     return os.path.join(_SOCKET_DIR, f"ctx-{os.getpid()}.sock")
@@ -232,6 +248,14 @@ def _escape_frame_key(text: str) -> str:
     return _escape_frame_value(text).replace(" ", "\\s").replace("\t", "\\t")
 
 
+def _ensure_private_dir(path: str) -> None:
+    """Create `path` with mode 0o700 and verify ownership, non-symlink, and non-group/world permissions."""
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o077):
+        raise OSError(f"unsafe private directory ownership or permissions: {path}")
+
+
 class ContextServer:
     """Producer: owns the current context, broadcasts changes, collects acknowledgements."""
 
@@ -269,18 +293,29 @@ class ContextServer:
         """Bind and serve, raising ChannelError if the socket cannot be created."""
         address = address or announced_address() or default_address()
         server = cls(address)
+        listener: Optional[socket.socket] = None
         try:
-            os.makedirs(os.path.dirname(address), mode=0o700, exist_ok=True)
+            sock_dir = os.path.dirname(address)
+            if sock_dir:
+                if os.path.abspath(sock_dir) == os.path.abspath(_SOCKET_DIR):
+                    _ensure_private_dir(sock_dir)
+                else:
+                    os.makedirs(sock_dir, mode=0o700, exist_ok=True)
             try:
                 os.unlink(address)
             except FileNotFoundError:
                 pass
             listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            listener.bind(address)
+            _unix_sock_op(listener.bind, address)
             listener.listen(128)
             shutil.rmtree(server._ticket_dir, ignore_errors=True)
-            os.makedirs(server._ticket_dir, mode=0o700, exist_ok=True)
+            _ensure_private_dir(server._ticket_dir)
         except OSError as exc:
+            if listener is not None:
+                try:
+                    listener.close()
+                except OSError:
+                    pass
             raise ChannelError(f"could not bind the context channel at {address}") from exc
         server._listener = listener
         server._wake_r, server._wake_w = socket.socketpair()
@@ -343,6 +378,27 @@ class ContextServer:
                 return
         selector.register(conn, selectors.EVENT_READ)
 
+    def _handle_unexpected_disconnect_locked(
+        self,
+        conn: socket.socket,
+        *,
+        context: Optional[str] = None,
+        sequence: Optional[int] = None,
+    ) -> None:
+        if conn not in self._acked or conn in self._left:
+            return
+        if self._confirmed_dead(conn):
+            self._taint_locked(conn, TAINT_INCOMPLETE, TAINT_SUBSCRIBER_DEAD, context=context)
+            self._promote_diag_locked(conn)
+        else:
+            self._lost.append(
+                (
+                    self._identity.get(conn, ""),
+                    self._context if context is None else context,
+                    self._sequence if sequence is None else sequence,
+                )
+            )
+
     def _read_ack(self, selector: selectors.BaseSelector, conn: socket.socket) -> None:
         try:
             chunk = conn.recv(4096)
@@ -362,22 +418,8 @@ class ContextServer:
                 # We can tell definitely which is the case by testing whether the
                 # process is still alive - probing if the assigned file ticket
                 # is still being held.
-                if not self._stopped and conn in self._acked and conn not in self._left:
-                    if self._confirmed_dead(conn):
-                        # It cannot possibly still be running, so it cannot misattribute or
-                        # miss work for a test it was never even told about: only the one it
-                        # was on is in doubt.
-                        self._taint_locked(conn, TAINT_INCOMPLETE, TAINT_SUBSCRIBER_DEAD)
-                        self._promote_diag_locked(conn)
-                    else:
-                        # Not confirmed dead: it may still be alive and running -- a long-lived
-                        # subscriber (a serving process, a disagg helper) that keeps entering
-                        # code now with no way to learn which test that belongs to.
-                        # Same as missing ACK: every test announced from here on may go uncounted,
-                        # or land on the stale context it's stuck on. They all can't be trusted.
-                        self._lost.append(
-                            (self._identity.get(conn, ""), self._context, self._sequence)
-                        )
+                if not self._stopped:
+                    self._handle_unexpected_disconnect_locked(conn)
                 self._drop_locked(conn)
                 self._progress.notify_all()
             conn.close()
@@ -521,6 +563,9 @@ class ContextServer:
             self._announced.append((sequence, nodeid))
             for conn in list(self._acked):
                 if not _send(conn, f"{_CONTEXT} {sequence} {nodeid}"):
+                    self._handle_unexpected_disconnect_locked(
+                        conn, context=superseded, sequence=sequence
+                    )
                     self._drop_locked(conn)
         if not ack_timeout:
             return True
@@ -577,7 +622,12 @@ class ContextServer:
                 self._sequence += 1
                 for conn in list(self._acked):
                     if not _send(conn, f"{_STOP} {self._sequence}"):
+                        self._handle_unexpected_disconnect_locked(conn)
                         self._drop_locked(conn)
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
         deadline = time.monotonic() + drain_timeout
         with self._progress:
             while self._acked:
@@ -595,7 +645,9 @@ class ContextServer:
                 pass
         if self._thread is not None:
             self._thread.join(_DEFAULT_JOIN_TIMEOUT)
-        for sock in (self._listener, self._wake_r, self._wake_w):
+        with self._lock:
+            leftover = list(self._acked)
+        for sock in (self._listener, self._wake_r, self._wake_w, *leftover):
             try:
                 sock.close()
             except OSError:
@@ -618,14 +670,19 @@ class ContextSubscriber:
         on_context: Callable[[str], None],
         on_stop: Callable[[], None],
         on_flush: Optional[Callable[[], None]] = None,
+        address: str = "",
     ) -> None:
         self._conn = conn
         self._on_context = on_context
         self._on_stop = on_stop
         self._on_flush = on_flush
+        self._address = address
         self._buffer = b""
         self._thread: Optional[threading.Thread] = None
         self._ticket_fh: Optional[object] = None
+        self._owner_pid = os.getpid()
+        self._initial_ready = False
+        self._closed_locally = False
 
     @classmethod
     def subscribe(
@@ -665,7 +722,7 @@ class ContextSubscriber:
         conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         conn.settimeout(timeout)
         try:
-            conn.connect(address)
+            _unix_sock_op(conn.connect, address)
         except OSError as exc:
             conn.close()
             # Reached only when an address was announced, so nothing listening is a
@@ -678,10 +735,22 @@ class ContextSubscriber:
                 safe_key = _escape_frame_key(key)
                 safe_value = _escape_frame_value(value)
                 _send(conn, f"{_DIAGNOSTIC} {safe_key} {safe_value}")
-        subscriber = cls(conn, on_context, on_stop, on_flush)
-        if not subscriber._pump(block=True):
+        subscriber = cls(conn, on_context, on_stop, on_flush, address=address)
+        deadline = time.monotonic() + timeout
+        try:
+            while not subscriber._initial_ready:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("timed out waiting for initial context frame")
+                conn.settimeout(remaining)
+                if not subscriber._pump(block=True, raise_on_error=True):
+                    conn.close()
+                    return None
+        except OSError as exc:
             conn.close()
-            return None
+            raise ChannelError(
+                f"could not receive initial context from the channel at {address}"
+            ) from exc
         conn.settimeout(None)
         subscriber._thread = threading.Thread(
             target=subscriber._run, daemon=True, name="cbts-context-subscriber"
@@ -689,16 +758,21 @@ class ContextSubscriber:
         subscriber._thread.start()
         return subscriber
 
-    def _pump(self, block: bool = False) -> bool:
+    def _pump(self, block: bool = False, *, raise_on_error: bool = False) -> bool:
         """Read one chunk and dispatch its frames; False once the channel is finished."""
         try:
             chunk = self._conn.recv(4096)
         except OSError as exc:
+            if self._closed_locally:
+                return False
+            if raise_on_error:
+                raise
             _report_unexpected("lost the context channel", exc)
             return False
         if not chunk:
-            # The producer exited without a STOP; treat it as one so coverage is saved.
-            self._on_stop()
+            if not self._closed_locally:
+                # The producer exited without a STOP; treat it as one so coverage is saved.
+                self._on_stop()
             return False
         self._buffer, frames = _frames(self._buffer, chunk)
         for frame in frames:
@@ -709,6 +783,7 @@ class ContextSubscriber:
             sequence, _, nodeid = payload.partition(" ")
             if kind == _CONTEXT:
                 self._on_context(nodeid)
+                self._initial_ready = True
                 # Flush before ACK-ing: once the producer sees this ACK it may conclude
                 # the superseded test is durably recorded (see ``TAINT_SUBSCRIBER_DEAD``,
                 # which trusts everything before the current context), so that has to be
@@ -716,6 +791,7 @@ class ContextSubscriber:
                 if self._on_flush is not None:
                     self._on_flush()
             elif kind == _STOP:
+                self._initial_ready = True
                 self._on_stop()
                 _send(self._conn, f"{_ACK} {sequence}")
                 return False
@@ -733,8 +809,23 @@ class ContextSubscriber:
         so we never need to release it ourselves.
         """
         try:
-            fh = open(path, "wb")
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if self._address:
+                allowed_dir = os.path.realpath(f"{self._address}.tickets")
+                parent_real = os.path.realpath(os.path.dirname(path))
+                base_nm = os.path.basename(path)
+                if parent_real != allowed_dir or not base_nm or base_nm in (".", ".."):
+                    raise OSError(f"refusing ticket path outside {allowed_dir}: {path}")
+            fd = os.open(
+                path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            fh = os.fdopen(fd, "wb")
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                fh.close()
+                raise
         except OSError as exc:
             _report_unexpected("could not hold the context channel ticket", exc)
             return
@@ -747,6 +838,14 @@ class ContextSubscriber:
 
     def close(self) -> None:
         """Leave the channel normally, waking our own reader and signalling EOF to the producer."""
+        self._closed_locally = True
+        if os.getpid() != self._owner_pid:
+            # Forked child exit must never send LEAVE or shutdown the parent's shared socket.
+            try:
+                self._conn.close()
+            except OSError:
+                pass
+            return
         _send(self._conn, _LEAVE)
         try:
             self._conn.shutdown(socket.SHUT_RDWR)

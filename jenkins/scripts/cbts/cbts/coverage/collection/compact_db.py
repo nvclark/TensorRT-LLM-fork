@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import os
 import re
 import sqlite3
@@ -73,6 +75,12 @@ def canonicalize_path(path: str, repository_root: Optional[str] = None) -> str:
 def _bare_test_id(test: str, stage: str) -> str:
     prefix = f"{stage}/"
     return test[len(prefix) :] if stage and test.startswith(prefix) else test
+
+
+def database_sha1(path: str | os.PathLike[str]) -> str:
+    """Hash a SQLite database in bounded O(1) memory."""
+    with Path(path).open("rb") as stream:
+        return hashlib.file_digest(stream, "sha1").hexdigest()
 
 
 def read_only_uri(path: str | os.PathLike[str]) -> str:
@@ -273,12 +281,19 @@ def create_query_indexes(connection: sqlite3.Connection) -> None:
 
 
 def _new_database(path: str | os.PathLike[str]) -> sqlite3.Connection:
-    output_path = Path(path)
-    if output_path.exists():
-        output_path.unlink()
-    connection = sqlite3.connect(output_path)
-    _configure_writer(connection)
-    _create_schema(connection)
+    if str(path) == ":memory:":
+        connection = sqlite3.connect(":memory:", uri=True)
+    else:
+        output_path = Path(path).resolve()
+        if output_path.exists():
+            output_path.unlink()
+        connection = sqlite3.connect(output_path.as_uri(), uri=True)
+    try:
+        _configure_writer(connection)
+        _create_schema(connection)
+    except BaseException:
+        connection.close()
+        raise
     return connection
 
 
@@ -551,7 +566,8 @@ def merge_databases(
                 connection.rollback()
                 raise
             finally:
-                connection.execute("DETACH DATABASE source")
+                with contextlib.suppress(sqlite3.Error):
+                    connection.execute("DETACH DATABASE source")
         if query_indexes:
             create_query_indexes(connection)
         connection.commit()
