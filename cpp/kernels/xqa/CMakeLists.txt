@@ -70,6 +70,7 @@ set(XQA_SOURCES
     "tma.h"
     "mha_components.cuh"
     "mla_sm120.cuh"
+    "specDec.h"
     "mha.cu"
     "mha_sm90.cu"
     "mla_sm120.cu")
@@ -81,9 +82,10 @@ set(XQA_SOURCES_H ${CMAKE_CURRENT_BINARY_DIR}/xqa_sources.h)
 add_custom_command(
   OUTPUT ${XQA_SOURCES_H}
   COMMAND ${Python3_EXECUTABLE} gen_cpp_header.py -o ${XQA_SOURCES_H}
-          --cuda_root ${CUDAToolkit_LIBRARY_ROOT}
+          --cuda_root ${CUDAToolkit_LIBRARY_ROOT} --depfile ${XQA_SOURCES_H}.d
   COMMENT "Generating xqa_sources.h for XQAJIT..."
   DEPENDS gen_cpp_header.py ${XQA_SOURCES}
+  DEPFILE ${XQA_SOURCES_H}.d
   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
   VERBATIM)
 add_custom_target(xqa_sources_h DEPENDS ${XQA_SOURCES_H})
@@ -144,10 +146,14 @@ if(BUILD_XQA_TESTS)
     add_custom_command(
       OUTPUT ${GENERATED_XQA_SOURCES}
       COMMAND
-        ./gen_cpp_header.py -o ${GENERATED_XQA_SOURCES} --embed-cuda-headers
-        --cuda_root ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}/..
+        ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/gen_cpp_header.py -o
+        ${GENERATED_XQA_SOURCES} --embed-cuda-headers --cuda_root
+        ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}/.. --depfile
+        ${GENERATED_XQA_SOURCES}.d
       DEPENDS gen_cpp_header.py ${XQA_SOURCES}
-      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+      DEPFILE ${GENERATED_XQA_SOURCES}.d
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+      VERBATIM)
     target_sources(unitTests PUBLIC ${GENERATED_XQA_SOURCES})
   endif()
 

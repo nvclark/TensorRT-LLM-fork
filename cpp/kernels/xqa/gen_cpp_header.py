@@ -43,6 +43,10 @@ parser.add_argument(
     '--cuda_root',
     help='CUDA Toolkit path (applicable when --embed-cuda-headers is ON)',
     default='/usr/local/cuda')
+parser.add_argument(
+    '--depfile',
+    help='optional Make-format dependency file (.d) listing embedded inputs',
+    default=None)
 
 args = parser.parse_args()
 
@@ -178,3 +182,22 @@ for output_fname, entries in D.items():
 
     with open(entry.output_fname, 'w') as f:
         f.write(output_content)
+
+    if args.depfile:
+        def _esc_dep(p: str) -> str:
+            return (
+                os.path.abspath(p)
+                .replace('\\', '/')
+                .replace('$', '$$')
+                .replace(' ', '\\ ')
+                .replace('#', '\\#')
+                .replace(':', '\\:')
+            )
+
+        dep_out = args.depfile if len(D) == 1 else f"{output_fname}.d"
+        dep_dir = os.path.dirname(dep_out)
+        if dep_dir:
+            Path(dep_dir).mkdir(parents=True, exist_ok=True)
+        dep_inputs = [_esc_dep(__file__)] + [_esc_dep(e.input_fname) for e in entries]
+        with open(dep_out, 'w') as df:
+            df.write(f"{_esc_dep(output_fname)}: {' '.join(dep_inputs)}\n")

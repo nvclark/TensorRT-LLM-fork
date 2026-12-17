@@ -738,14 +738,37 @@ def _check_file(path: Path, content: str) -> bool:
     return False
 
 
-def generate(schema: Schema, out_dir: Path, check: bool, root_class: str) -> int:
+def generate(
+    schema: Schema,
+    out_dir: Path,
+    check: bool,
+    root_class: str,
+    dep_inputs: tuple[Path, ...] = (),
+) -> int:
     status = 0
+
+    def _esc_dep(p: Path) -> str:
+        return (
+            str(p.resolve())
+            .replace("\\", "/")
+            .replace("$", "$$")
+            .replace(" ", "\\ ")
+            .replace("#", "\\#")
+            .replace(":", "\\:")
+        )
+
+    resolved_deps = " ".join(sorted({_esc_dep(p) for p in dep_inputs})) if dep_inputs else ""
     for filename, content in render_all(schema, root_class).items():
         path = out_dir / filename
         if check:
             status |= 0 if _check_file(path, content) else 1
             continue
         action = "updated" if _write_if_changed(path, content) else "unchanged"
+        if resolved_deps:
+            _write_if_changed(
+                path.with_name(f"{path.name}.d"),
+                f"{_esc_dep(path)}: {resolved_deps}\n",
+            )
         print(f"{action}: {path}")
     return status
 
@@ -795,11 +818,13 @@ def main() -> int:
     args = parse_args()
     try:
         paths = args.module_paths or list(DEFAULT_MODULE_PATHS)
+        usage_sources = () if args.no_usage_filter else tuple(args.usage_paths or DEFAULT_USAGE_PATHS)
         usage = (
-            None if args.no_usage_filter else scan_usage(args.usage_paths or DEFAULT_USAGE_PATHS)
+            None if args.no_usage_filter else scan_usage(list(usage_sources))
         )
         schema = load_schemas(paths, args.class_name, usage=usage)
-        return generate(schema, args.out_dir, args.check, args.class_name)
+        dep_inputs = (Path(__file__), *paths, *usage_sources)
+        return generate(schema, args.out_dir, args.check, args.class_name, dep_inputs=dep_inputs)
     except (OSError, SyntaxError, ValueError) as error:
         print(f"FmhaParams generation failed: {error}", file=sys.stderr)
         return 2
