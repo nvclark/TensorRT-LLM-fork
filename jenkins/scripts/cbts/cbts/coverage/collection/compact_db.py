@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import sqlite3
@@ -73,6 +74,12 @@ def canonicalize_path(path: str, repository_root: Optional[str] = None) -> str:
 def _bare_test_id(test: str, stage: str) -> str:
     prefix = f"{stage}/"
     return test[len(prefix) :] if stage and test.startswith(prefix) else test
+
+
+def database_sha1(path: str | os.PathLike[str]) -> str:
+    """Hash a SQLite database in bounded O(1) memory."""
+    with Path(path).open("rb") as stream:
+        return hashlib.file_digest(stream, "sha1").hexdigest()
 
 
 def read_only_uri(path: str | os.PathLike[str]) -> str:
