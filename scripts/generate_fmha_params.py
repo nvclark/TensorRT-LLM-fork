@@ -791,15 +791,37 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _write_cbts_provenance(
+    out_dir: Path, module_paths: list[Path], usage_paths: list[Path]
+) -> None:
+    """Record exact configure-time generator inputs for CBTS build-graph provenance (#49)."""
+    import json
+
+    repo_root = Path(__file__).resolve().parents[1]
+    rels: list[str] = []
+    for p in (*module_paths, *usage_paths, Path(__file__).resolve()):
+        try:
+            rels.append(p.resolve().relative_to(repo_root).as_posix())
+        except ValueError:
+            continue
+    manifest = out_dir / ".cbts_inputs.json"
+    _write_if_changed(
+        manifest,
+        json.dumps({"inputs": sorted(set(rels))}, indent=2) + "\n",
+    )
+
+
 def main() -> int:
     args = parse_args()
     try:
         paths = args.module_paths or list(DEFAULT_MODULE_PATHS)
-        usage = (
-            None if args.no_usage_filter else scan_usage(args.usage_paths or DEFAULT_USAGE_PATHS)
-        )
+        usage_paths = [] if args.no_usage_filter else list(args.usage_paths or DEFAULT_USAGE_PATHS)
+        usage = None if args.no_usage_filter else scan_usage(usage_paths)
         schema = load_schemas(paths, args.class_name, usage=usage)
-        return generate(schema, args.out_dir, args.check, args.class_name)
+        rc = generate(schema, args.out_dir, args.check, args.class_name)
+        if rc == 0 and not args.check:
+            _write_cbts_provenance(args.out_dir, list(paths), usage_paths)
+        return rc
     except (OSError, SyntaxError, ValueError) as error:
         print(f"FmhaParams generation failed: {error}", file=sys.stderr)
         return 2
