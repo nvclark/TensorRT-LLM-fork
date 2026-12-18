@@ -31,6 +31,18 @@ if [[ ! -f "${TEMPLATE_FILE}" ]]; then
 fi
 
 mkdir -p "${JOB_WORKSPACE}"
+CBTS_OUTER_DIR="$(cd "${TEMPLATE_DIR}/../../.." && pwd)"
+REPO_ROOT="$(cd "${CBTS_OUTER_DIR}/../../.." && pwd)"
+if [[ -z "${CBTS_PREBUILT_NATIVE_DIR:-}" ]]; then
+    for _cand in "${REPO_ROOT}/attribution/cbts_native" "${REPO_ROOT}/../attribution/cbts_native"; do
+        if [[ -d "${_cand}" ]]; then
+            export CBTS_PREBUILT_NATIVE_DIR="${_cand}"
+            break
+        fi
+    done
+fi
+PYTHONPATH="${CBTS_OUTER_DIR}${PYTHONPATH:+:$PYTHONPATH}" \
+    python3 -m cbts.coverage.collection.native_runtime "${REPO_ROOT}" >/dev/null || true
 
 sed \
     -e "s|@TRTLLM_WHEEL_PATH@|${TRTLLM_WHEEL_PATH}|g" \
