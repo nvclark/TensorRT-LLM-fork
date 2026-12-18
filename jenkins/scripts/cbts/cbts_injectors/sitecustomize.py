@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Iterable, Mapping, Optional
 
 from cbts.coverage.collection import hooks, process_roles
 from cbts.coverage.collection.import_watch import ImportCompletionWatcher
+from cbts.coverage.collection.native_runtime import disable_cuda_hook_in_process
 from cbts.coverage.collection.pystart import PyStartTracker, read_source_config
 
 if TYPE_CHECKING:
@@ -46,11 +47,33 @@ _OUTER_PYTEST = "outer_pytest"
 _INNER_PYTEST = "inner_pytest"
 _IS_PYTEST_PROCESS = _ROLE in (_OUTER_PYTEST, _INNER_PYTEST)
 
+
+def _strip_cbts_cuda_preload() -> None:
+    raw_preload = os.environ.get("LD_PRELOAD")
+    if not raw_preload:
+        return
+    kept = [
+        entry
+        for token in raw_preload.split(":")
+        for entry in token.split()
+        if entry and "libcbts_cuda_hook.so" not in os.path.basename(entry)
+    ]
+    if kept:
+        os.environ["LD_PRELOAD"] = ":".join(kept)
+    else:
+        os.environ.pop("LD_PRELOAD", None)
+
+
 # Drop the gate var so build tooling / Ray infra and everything they spawn opt out of instrumentation.
-if os.getenv("CBTS_COVERAGE_CONFIG") and (
-    process_roles.is_dependency_build_process() or process_roles.is_ray_infra_process()
-):
+if (
+    os.getenv("CBTS_COVERAGE_CONFIG")
+    or os.getenv("CBTS_NATIVE_SPOOL_DIR")
+    or "libcbts_cuda_hook.so" in os.environ.get("LD_PRELOAD", "")
+) and (process_roles.is_dependency_build_process() or process_roles.is_ray_infra_process()):
     os.environ.pop("CBTS_COVERAGE_CONFIG", None)
+    os.environ.pop("CBTS_NATIVE_SPOOL_DIR", None)
+    _strip_cbts_cuda_preload()
+    disable_cuda_hook_in_process()
 
 
 if os.getenv("CBTS_COVERAGE_CONFIG"):
@@ -96,18 +119,27 @@ if os.getenv("CBTS_COVERAGE_CONFIG"):
     # Named by whoever renders the rcfile (make_coveragerc.sh writes it into data_file too, but
     # that copy is a filename, not an interface).
     _stage = os.environ.get("CBTS_STAGE", "").strip() or "stage"
+    os.environ.setdefault("CBTS_STAGE", _stage)
 
     try:
         _PERIODIC_SAVE_SECONDS = max(0.1, float(os.environ.get("CBTS_PERIODIC_SAVE_SECONDS", "5")))
     except ValueError:
         _PERIODIC_SAVE_SECONDS = 5.0
+    _INIT_PID = os.getpid()
     _stop_event = threading.Event()
+    _final_save_lock = threading.Lock()
+    _fork_finalized_pids: set[int] = set()
     # Set by _subscribe_to_context_channel below; _final_save closes it so a normal
     # process exit sends LEAVE instead of leaving the producer to infer a crash from a bare EOF.
     _subscriber: Optional["ContextSubscriber"] = None
 
     _tracker = PyStartTracker(
-        _src, _data_dir, _stage, repository_root=_repository_root, include=_include
+        _src,
+        _data_dir,
+        _stage,
+        repository_root=_repository_root,
+        include=_include,
+        sync_env_test_id=not _IS_PYTEST_PROCESS,
     )
 
     def _log_taint(nodeid: Optional[str], kind: str, reason: str) -> None:
@@ -152,10 +184,12 @@ if os.getenv("CBTS_COVERAGE_CONFIG"):
             _tracker.record_outcome(nodeid or "", outcome)
 
         def flush_coverage(self) -> Optional[str]:
-            if _stop_event.is_set():
-                return None
+            if os.getpid() == _INIT_PID:
+                if _stop_event.is_set():
+                    return None
+                _stop_event.set()
             try:
-                return _tracker.save()
+                return _tracker.save(final=True)
             except Exception as e:
                 # Same guard as _save_active: this is called from cbts_plugin's
                 # pytest_sessionfinish, after every test has already run and reported,
@@ -184,32 +218,42 @@ if os.getenv("CBTS_COVERAGE_CONFIG"):
     hooks.active = _active_hooks
 
     def _save_active() -> None:
-        if _stop_event.is_set():
+        if os.getpid() == _INIT_PID and _stop_event.is_set():
             return
         try:
-            _tracker.save()
+            _tracker.save(final=False)
         except Exception as e:
             safe_print(f"[cbts] periodic save failed in pid {os.getpid()}: {e!r}")
 
-    def _final_save() -> None:
-        """Last save for this process; idempotent, so STOP, atexit, and on_stop can all call it.
-
-        Closes the channel subscriber (if any) after saving: a subscriber that just lets the
-        process exit sends no goodbye, so the producer can only infer a crash from the bare
-        EOF and has to taint every test it announces afterward on this subscriber's behalf.
-        Closing here sends LEAVE first, telling the producer this departure was expected and
-        this process's coverage is already safely on disk.
-        """
-        if _stop_event.is_set():
-            return
-        _stop_event.set()
+    def _run_final_save_body(label: str, cur_pid: int) -> None:
         try:
-            _tracker.save()
             _tracker.stop()
+            _tracker.save(final=True)
         except Exception as e:
-            safe_print(f"[cbts] final save failed in pid {os.getpid()}: {e!r}")
+            safe_print(f"[cbts] {label} save failed in pid {cur_pid}: {e!r}")
+
+    def _final_save() -> None:
+        """Idempotent final save and graceful channel LEAVE on process shutdown."""
+        cur_pid = os.getpid()
+        if cur_pid != _INIT_PID:
+            if cur_pid in _fork_finalized_pids:
+                return
+            _fork_finalized_pids.add(cur_pid)
+            _run_final_save_body("forked final", cur_pid)
+        else:
+            with _final_save_lock:
+                if _stop_event.is_set():
+                    return
+                try:
+                    _run_final_save_body("final", cur_pid)
+                finally:
+                    _stop_event.set()
         if _subscriber is not None:
             _subscriber.close()
+
+    def _on_channel_stop() -> None:
+        os.environ.pop("CBTS_TEST_ID", None)
+        _final_save()
 
     atexit.register(_final_save)
 
@@ -267,7 +311,7 @@ if os.getenv("CBTS_COVERAGE_CONFIG"):
             try:
                 _subscriber = ContextSubscriber.subscribe(
                     on_context=_active_hooks.switch_test_context,
-                    on_stop=_final_save,
+                    on_stop=_on_channel_stop,
                     on_flush=_save_active,
                     identity=_tracker.process_uid,
                     diagnostics=_subscriber_diagnostics(),
@@ -288,7 +332,9 @@ if os.getenv("CBTS_COVERAGE_CONFIG"):
                 # heard no announcement, so that half is stage-scoped. A reachable
                 # address that failed to connect is not retried: that is a real
                 # failure, not a not-yet-announced one.
-                _log_taint(_tracker._ctx, TAINT_ATTRIBUTION, TAINT_NOT_SUBSCRIBED)
+                spawn_ctx = _tracker._ctx
+                os.environ.pop("CBTS_TEST_ID", None)
+                _log_taint(spawn_ctx, TAINT_ATTRIBUTION, TAINT_NOT_SUBSCRIBED)
                 _log_taint("", TAINT_INCOMPLETE, TAINT_NOT_SUBSCRIBED)
 
         def _activate_tracker() -> None:
@@ -365,19 +411,11 @@ if os.getenv("CBTS_COVERAGE_CONFIG"):
         # leaves the patch unused. It's usually the *coordinator* (not a worker) that constructs
         # the pool.
         _watched_imports = {"mpi4py.futures": _install_pool_patch}
-        if process_roles.is_mpi_pool_worker():
-            # This process's channel address arrives only through mpi4py's own sync
-            # handshake, not at exec like an ordinary child's -- see
-            # process_roles.is_mpi_pool_worker and _install_worker_sync_hook. Defer
-            # activation to that hook instead of attempting it now, when it is
-            # guaranteed to find no address yet.
+        _is_mpi_worker = process_roles.is_mpi_pool_worker()
+        if _is_mpi_worker:
             _watched_imports["mpi4py.futures._lib"] = _install_worker_sync_hook
-            sys.meta_path.insert(0, ImportCompletionWatcher(_watched_imports))
-        else:
-            sys.meta_path.insert(0, ImportCompletionWatcher(_watched_imports))
-            # No barrier to protect for any other product process (trtllm-serve, disagg
-            # helpers, an mpirun-launched MPICommExecutor sibling, ...): activate
-            # immediately, same as a pytest process, so its import phase gets recorded too.
+        sys.meta_path.insert(0, ImportCompletionWatcher(_watched_imports))
+        if not _is_mpi_worker:
             _activate_tracker()
 
     if _ROLE == _INNER_PYTEST:
