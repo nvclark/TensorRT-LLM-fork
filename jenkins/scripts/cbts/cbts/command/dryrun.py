@@ -52,6 +52,13 @@ DB and pass `--coverage-db`::
 
     PYTHONPATH=jenkins/scripts/cbts python3 -m cbts.command dryrun \\
         --window 40 --filter all --coverage-db /path/to/cbts_touchmap.sqlite
+
+Native C/C++/CUDA replay (`--native-mode enabled`) passes each replay's base and
+tip to `cbts.command main` through `--coverage-db-meta`; it narrows only when the
+opened SQLite DB records that exact base as its producing commit::
+
+    PYTHONPATH=jenkins/scripts/cbts python3 -m cbts.command dryrun \\
+        --sha 219559c --coverage-db /path/to/cbts_touchmap.sqlite --native-mode enabled
 """
 
 from __future__ import annotations
@@ -68,6 +75,11 @@ from typing import Optional
 
 import click
 
+from cbts.coverage.collection.compact_db import database_sha1
+from cbts.coverage.selection.native_file_selector import DEFAULT_NATIVE_MODE, NATIVE_MODES
+from cbts.coverage.selection.touch_db import TouchDB
+from cbts.rules.out_of_scope import is_out_of_scope
+
 THIS_FILE = Path(__file__).resolve()
 # jenkins/scripts/cbts/cbts/command/dryrun.py -> jenkins/scripts/cbts (outer vendor dir);
 # put on PYTHONPATH for the `cbts.command main` subprocess below.
@@ -77,6 +89,47 @@ DEFAULT_REPO_ROOT = THIS_FILE.parents[5]  # repo root
 TEST_DB_REL = "tests/integration/test_lists/test-db"
 GROOVY_REL = "jenkins/L0_Test.groovy"
 PR_RE = re.compile(r"\(#(\d+)\)\s*$")
+_HUNK_MARKER_RE = re.compile(r"(?m)^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
+_TIER1_NON_PY_PREFIXES = (
+    "tests/",
+    "cpp/tests/",
+    "docs/",
+    "agent-flow/",
+    "tensorrt_llm/grpc/openengine/",
+    "tensorrt_llm/_torch/modeling_v2/",
+    "cpp/tensorrt_llm/modeling_v2/",
+    "examples/visual_gen/",
+    "scripts/visualgen_eval/",
+    "tensorrt_llm/_torch/visual_gen/",
+    "tensorrt_llm/media/",
+    "tensorrt_llm/visual_gen/",
+    "tensorrt_llm/_torch/speculative/",
+    "tensorrt_llm/models/eagle/",
+    "tensorrt_llm/models/medusa/",
+    "tensorrt_llm/models/redrafter/",
+    "examples/eagle/",
+    "examples/medusa/",
+    "examples/redrafter/",
+    "examples/draft_target_model/",
+    "examples/ngram/",
+)
+_TIER1_EXACT_PATHS = frozenset(
+    {
+        "pyproject.toml",
+        "cpp/cmake/modules/modeling_v2.cmake",
+        "tensorrt_llm/schemas/trtllm-serve-visual-gen-config.schema.json",
+    }
+)
+
+
+def _declines_off_preflight(files: list[str]) -> bool:
+    return any(
+        not f.endswith((".py", ".md", ".rst", "/pyproject.toml"))
+        and f not in _TIER1_EXACT_PATHS
+        and not f.startswith(_TIER1_NON_PY_PREFIXES)
+        and not is_out_of_scope(f)
+        for f in files
+    )
 
 
 # --- git helpers ------------------------------------------------------------
@@ -92,37 +145,107 @@ def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProc
     )
 
 
-def _list_changed_files(repo: Path, sha: str) -> list[str]:
-    out = _git(repo, "show", "--name-only", "--pretty=format:", sha).stdout
-    return [ln for ln in out.splitlines() if ln.strip()]
+def _git_bytes(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], cwd=str(repo), capture_output=True, check=check)
 
 
-def _file_diff(repo: Path, sha: str, path: str) -> str:
-    return _git(repo, "diff", f"{sha}^", sha, "--", path, check=False).stdout
+def _diff_names(
+    repo: Path, base_sha: str, tip_sha: str, *, check: bool = True
+) -> Optional[list[str]]:
+    """Byte-exact `git diff --no-renames --name-only -z`; None if git fails with `check=False`."""
+    proc = _git_bytes(
+        repo, "diff", "--no-renames", "--name-only", "-z", base_sha, tip_sha, check=check
+    )
+    if proc.returncode != 0:
+        return None
+    return [p.decode("utf-8", "surrogateescape") for p in proc.stdout.split(b"\0") if p]
 
 
-def _split_range(expr: str) -> tuple[str, str, str]:
-    """Split a git range into (base, tip, diff_arg).
+def _normalize_jenkins_patch(raw_patch: str) -> str:
+    """Keep a patch only if it has a hunk; a mode-only edit becomes "" as in Jenkins."""
+    return raw_patch if raw_patch and _HUNK_MARKER_RE.search(raw_patch) is not None else ""
 
-    Supports 'A..B' (endpoint diff), 'A...B' (merge-base diff), and a bare
-    'A' (treated as A^..A, the single-commit diff). `diff_arg` is passed
-    verbatim to `git diff`, preserving two- vs three-dot semantics; an empty
-    side defaults to HEAD, matching git's own range parsing.
+
+def _rev_commit(repo: Path, rev: str) -> str:
+    return _git(repo, "rev-parse", "--verify", f"{rev or 'HEAD'}^{{commit}}").stdout.strip()
+
+
+def _resolve_commit_pair(repo: Path, expr: str) -> tuple[str, str]:
+    """Resolve a replay expression to the one (base, tip) pair filenames and patches use.
+
+    'A...B' diffs from the merge base, 'A..B' from A, and a bare 'A' from its first
+    parent (also for merges). An empty side defaults to HEAD, matching git's own range
+    parsing. A missing parent (root or shallow boundary) raises CalledProcessError.
     """
-    for sep in ("...", ".."):
-        if sep in expr:
-            left, right = expr.split(sep, 1)
-            return (left or "HEAD"), (right or "HEAD"), expr
-    return f"{expr}^", expr, f"{expr}^..{expr}"
+    if "..." in expr:
+        left, right = expr.split("...", 1)
+        left_sha, tip_sha = _rev_commit(repo, left), _rev_commit(repo, right)
+        return _git(repo, "merge-base", left_sha, tip_sha).stdout.strip(), tip_sha
+    if ".." in expr:
+        left, right = expr.split("..", 1)
+        return _rev_commit(repo, left), _rev_commit(repo, right)
+    tip_sha = _rev_commit(repo, expr)
+    return _git(repo, "rev-parse", "--verify", f"{tip_sha}^1").stdout.strip(), tip_sha
 
 
-def _list_changed_files_range(repo: Path, diff_arg: str) -> list[str]:
-    out = _git(repo, "diff", "--name-only", diff_arg).stdout
-    return [ln for ln in out.splitlines() if ln.strip()]
+def _collect_pair_files_and_diffs(
+    repo: Path, base_sha: str, tip_sha: str
+) -> tuple[list[str], dict[str, str]]:
+    """Collect changed files and Jenkins-normalized unified diffs for `(base_sha, tip_sha)`."""
+    tokens = _git_bytes(repo, "diff", "-M", "--name-status", "-z", base_sha, tip_sha).stdout.split(
+        b"\0"
+    )
+    if tokens and tokens[-1] == b"":
+        tokens.pop()
+    files: list[str] = []
+    seen: set[str] = set()
+    diffs: dict[str, str] = {}
+
+    def _add(p: str) -> None:
+        if p and p not in seen:
+            seen.add(p)
+            files.append(p)
+
+    def _diff_no_renames(p: str) -> str:
+        return _normalize_jenkins_patch(
+            _git(repo, "diff", "--no-renames", base_sha, tip_sha, "--", p, check=False).stdout
+        )
+
+    idx = 0
+    while idx < len(tokens):
+        status = tokens[idx].decode("ascii", "replace")
+        idx += 1
+        if not status:
+            continue
+        code = status[0]
+        if code in ("R", "C") and idx + 1 < len(tokens):
+            old_p = tokens[idx].decode("utf-8", "surrogateescape")
+            new_p = tokens[idx + 1].decode("utf-8", "surrogateescape")
+            idx += 2
+            norm_patch = _normalize_jenkins_patch(
+                _git(repo, "diff", "-M", base_sha, tip_sha, "--", old_p, new_p, check=False).stdout
+            )
+            if code == "R":
+                _add(old_p)
+                diffs[old_p] = norm_patch
+            _add(new_p)
+            diffs[new_p] = norm_patch
+        elif idx < len(tokens):
+            p = tokens[idx].decode("utf-8", "surrogateescape")
+            idx += 1
+            _add(p)
+            diffs[p] = _diff_no_renames(p)
+
+    for p in _diff_names(repo, base_sha, tip_sha) or ():
+        if p not in seen:
+            _add(p)
+            diffs[p] = _diff_no_renames(p)
+    return files, diffs
 
 
-def _file_diff_range(repo: Path, diff_arg: str, path: str) -> str:
-    return _git(repo, "diff", diff_arg, "--", path, check=False).stdout
+def _list_changed_files(repo: Path, sha: str) -> list[str]:
+    base_sha, tip_sha = _resolve_commit_pair(repo, sha)
+    return _diff_names(repo, base_sha, tip_sha) or []
 
 
 def _resolve_pr(subject: str, sha: str) -> tuple[str, str]:
@@ -137,14 +260,23 @@ def _resolve_pr(subject: str, sha: str) -> tuple[str, str]:
 
 
 def _run_cbts(
-    payload: dict, test_db: Path, groovy: Path, repo: Path, coverage_db: Optional[str] = None
+    payload: dict,
+    test_db: Path,
+    groovy: Path,
+    repo: Path,
+    coverage_db: Optional[str] = None,
+    native_mode: str = DEFAULT_NATIVE_MODE,
+    coverage_db_meta: Optional[dict] = None,
+    scratch_dir: Optional[Path] = None,
 ) -> dict:
     """Invoke `cbts.command main` as a subprocess against one payload and parse its decision JSON.
 
     Always targets the current checkout's `cbts` package (not the replayed worktree's), so a
     replay evaluates today's rules against a historical diff, not historical rules.
+    `coverage_db_meta` is passed as the `--coverage-db-meta` sidecar.
     """
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+    tmp_d = str(scratch_dir) if scratch_dir is not None else None
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, dir=tmp_d) as f:
         json.dump(payload, f)
         path = f.name
     argv = [
@@ -161,12 +293,24 @@ def _run_cbts(
         str(groovy),
     ]
     env = dict(os.environ, PYTHONPATH=str(CBTS_OUTER_DIR))
+    meta_path: Optional[str] = None
     if coverage_db:
         argv += ["--coverage-db", coverage_db]
+        if coverage_db_meta is not None:
+            with tempfile.NamedTemporaryFile(
+                "w", suffix=".meta.json", delete=False, dir=tmp_d
+            ) as mf:
+                json.dump(coverage_db_meta, mf)
+                meta_path = mf.name
+            argv += ["--coverage-db-meta", meta_path]
+    if native_mode != "off":
+        argv += ["--native-mode", native_mode]
     try:
         res = subprocess.run(argv, capture_output=True, text=True, check=False, env=env)
     finally:
         os.unlink(path)
+        if meta_path is not None:
+            os.unlink(meta_path)
     if res.returncode != 0:
         return {"_error": res.stderr.strip(), "_returncode": res.returncode}
     try:
@@ -185,11 +329,13 @@ def _fmt_summary(
     files: list[str],
     result: dict,
     tests_only: bool,
+    base_sha: str = "",
 ) -> str:
     lines = [
         f"PR:                {pr_url}",
         f"Subject:           {subject}",
         f"SHA:               {sha}",
+        *([f"Base SHA:          {base_sha}"] if base_sha else []),
         "Stage scope:       all candidates (Jenkins applies command scope downstream)",
         f"Tests-only:        {tests_only}",
         f"Files changed ({len(files)}):",
@@ -204,6 +350,8 @@ def _fmt_summary(
     lines.append(f"scopes:               {result.get('scopes', [])}")
     lines.append(f"sanity_required:      {result.get('sanity_required')}")
     lines.append(f"perfsanity_required:  {result.get('perfsanity_required')}")
+    lines.append(f"coverage_db_commit:   {result.get('coverage_db_commit')!r}")
+    lines.append(f"coverage_db_base_commit: {result.get('coverage_db_base_commit')!r}")
     lines.append(f"coverage_compatibility: {result.get('coverage_compatibility')}")
     lines.append(f"coverage_decline_category: {result.get('coverage_decline_category')!r}")
     lines.append(f"coverage_decline_reason: {result.get('coverage_decline_reason')!r}")
@@ -284,15 +432,57 @@ def _prep_pr_dir(out_dir: Path, label: str) -> Path:
     return pr_dir
 
 
+def _build_replay_meta(
+    repo: Path,
+    coverage_db: str,
+    base_sha: str,
+    tip_sha: str,
+    db_commit: Optional[str],
+    check_db_drift: bool,
+) -> dict:
+    """The `--coverage-db-meta` sidecar binding one replay to the DB and its commit pair.
+
+    Empty replay drift is accepted only when the opened SQLite DB records `base_sha`
+    as its producing commit; any other revision declines native replay.
+    """
+    meta: dict = {
+        "replay": True,
+        "check_db_drift": bool(check_db_drift),
+        "commit": db_commit,
+        "base_commit": base_sha,
+        "pr_head": tip_sha,
+        "patch_apply_status": "clean",
+        "allow_git_drift_fallback": False,
+        "drift": None,
+        "drift_changed_files": None,
+    }
+    try:
+        meta["coverage_db_sha1"] = database_sha1(coverage_db)
+    except OSError:
+        pass
+    if db_commit and db_commit == base_sha:
+        meta.update({"drift": 0, "drift_status": "identical", "drift_changed_files": []})
+    elif check_db_drift and db_commit:
+        drift_files = _diff_names(repo, db_commit, base_sha, check=False)
+        if drift_files:
+            meta["drift"] = len(drift_files)
+            meta["drift_changed_files"] = drift_files
+    return meta
+
+
 def _cbts_for_snapshot(
     repo: Path,
+    base_sha: str,
     tip_sha: str,
     files: list[str],
     diffs: dict[str, str],
     pr_dir: Path,
     coverage_db: Optional[str] = None,
+    native_mode: str = DEFAULT_NATIVE_MODE,
+    db_commit: Optional[str] = None,
+    check_db_drift: bool = False,
 ) -> dict:
-    """Run CBTS against the tree at `tip_sha` over `files`/`diffs`.
+    """Run CBTS against the tree at `tip_sha` over `files`/`diffs` (the `base_sha..tip_sha` diff).
 
     Materializes `tip_sha` as a detached worktree so every path CBTS reads
     (post-change YAML, .py source, accuracy refs) is the end-state of the
@@ -301,15 +491,36 @@ def _cbts_for_snapshot(
     """
     if not files:
         return {"_error": "no files changed"}
-    payload = {"changed_files": files, "diffs": diffs}
-    with tempfile.TemporaryDirectory() as td:
+    payload = {
+        "changed_files": files,
+        "diffs": diffs,
+        "base_commit": base_sha,
+        "head_commit": tip_sha,
+    }
+    eff_cov_db = None if (native_mode == "off" and _declines_off_preflight(files)) else coverage_db
+    meta: Optional[dict] = None
+    if eff_cov_db:
+        try:
+            with TouchDB.open(eff_cov_db) as tdb_lazy:
+                opened_commit = tdb_lazy.collection_commit()
+                db_commit = (
+                    opened_commit if (db_commit is None or opened_commit == db_commit) else None
+                )
+        except Exception:  # noqa: BLE001
+            db_commit = None
+        meta = _build_replay_meta(repo, eff_cov_db, base_sha, tip_sha, db_commit, check_db_drift)
+    with tempfile.TemporaryDirectory(
+        dir=str(pr_dir.parent) if pr_dir.parent.is_dir() else None
+    ) as td:
         wt = Path(td) / "wt"
         _git(repo, "worktree", "add", "--detach", str(wt), tip_sha)
         try:
             test_db = wt / TEST_DB_REL
             groovy = wt / GROOVY_REL
             shared_out = wt / "cbts_test_db"
-            result = _run_cbts(payload, test_db, groovy, wt, coverage_db)
+            result = _run_cbts(
+                payload, test_db, groovy, wt, eff_cov_db, native_mode, meta, Path(td)
+            )
             if shared_out.exists():
                 for yml in shared_out.glob("*.yml"):
                     shutil.copy2(yml, pr_dir / yml.name)
@@ -323,16 +534,30 @@ def _replay_one(
     sha: str,
     out_dir: Path,
     coverage_db: Optional[str] = None,
+    native_mode: str = DEFAULT_NATIVE_MODE,
+    db_commit: Optional[str] = None,
+    check_db_drift: bool = False,
 ) -> tuple[str, str, list[str], str, dict, bool]:
-    subject = _git(repo, "log", "-1", "--pretty=%s", sha).stdout.strip()
-    label, pr_url = _resolve_pr(subject, sha)
-    files = _list_changed_files(repo, sha)
+    base_sha, tip_sha = _resolve_commit_pair(repo, sha)
+    subject = _git(repo, "log", "-1", "--pretty=%s", tip_sha).stdout.strip()
+    label, pr_url = _resolve_pr(subject, tip_sha)
+    files, diffs = _collect_pair_files_and_diffs(repo, base_sha, tip_sha)
     tests_only = _is_tests_only(files)
     pr_dir = _prep_pr_dir(out_dir, label)
-    diffs = {f: _file_diff(repo, sha, f) for f in files}
-    result = _cbts_for_snapshot(repo, sha, files, diffs, pr_dir, coverage_db)
+    result = _cbts_for_snapshot(
+        repo,
+        base_sha,
+        tip_sha,
+        files,
+        diffs,
+        pr_dir,
+        coverage_db,
+        native_mode,
+        db_commit,
+        check_db_drift,
+    )
     (pr_dir / "summary.txt").write_text(
-        _fmt_summary(pr_url, sha, subject, files, result, tests_only)
+        _fmt_summary(pr_url, tip_sha, subject, files, result, tests_only, base_sha=base_sha)
     )
     return label, pr_url, files, subject, result, tests_only
 
@@ -342,6 +567,9 @@ def _replay_range(
     range_expr: str,
     out_dir: Path,
     coverage_db: Optional[str] = None,
+    native_mode: str = DEFAULT_NATIVE_MODE,
+    db_commit: Optional[str] = None,
+    check_db_drift: bool = False,
 ) -> tuple[str, str, list[str], str, dict, bool]:
     """Replay the cumulative diff of a git range as a single CBTS run.
 
@@ -349,22 +577,42 @@ def _replay_range(
     `git diff` over the range supplies changed_files + diffs. This mirrors
     how a real PR is evaluated (whole-PR diff, not commit-by-commit).
     """
-    base, tip, diff_arg = _split_range(range_expr)
-    tip_sha = _git(repo, "rev-parse", tip).stdout.strip()
-    base_sha = _git(repo, "rev-parse", base, check=False).stdout.strip()
+    base_sha, tip_sha = _resolve_commit_pair(repo, range_expr)
     subject = _git(repo, "log", "-1", "--pretty=%s", tip_sha).stdout.strip()
-    files = _list_changed_files_range(repo, diff_arg)
+    files, diffs = _collect_pair_files_and_diffs(repo, base_sha, tip_sha)
     tests_only = _is_tests_only(files)
-    base_disp = base_sha[:8] or base
-    label = f"range-{base_disp}-{tip_sha[:8]}"
-    pr_url = f"range {range_expr} (base={base_disp}, tip={tip_sha[:8]})"
+    label = f"range-{base_sha[:8]}-{tip_sha[:8]}"
+    pr_url = f"range {range_expr} (base={base_sha[:8]}, tip={tip_sha[:8]})"
     pr_dir = _prep_pr_dir(out_dir, label)
-    diffs = {f: _file_diff_range(repo, diff_arg, f) for f in files}
-    result = _cbts_for_snapshot(repo, tip_sha, files, diffs, pr_dir, coverage_db)
+    result = _cbts_for_snapshot(
+        repo,
+        base_sha,
+        tip_sha,
+        files,
+        diffs,
+        pr_dir,
+        coverage_db,
+        native_mode,
+        db_commit,
+        check_db_drift,
+    )
     (pr_dir / "summary.txt").write_text(
-        _fmt_summary(pr_url, tip_sha, subject, files, result, tests_only)
+        _fmt_summary(pr_url, tip_sha, subject, files, result, tests_only, base_sha=base_sha)
     )
     return label, pr_url, files, subject, result, tests_only
+
+
+def _record_missing_parent_error(
+    repo: Path, out_dir: Path, sha: str, err_detail: str
+) -> tuple[str, str, list[str], str, dict, bool]:
+    """An ERROR row for a commit whose first parent is missing (root or shallow boundary)."""
+    subj_proc = _git(repo, "log", "-1", "--pretty=%s", sha, check=False)
+    subject = subj_proc.stdout.strip() if subj_proc.returncode == 0 else sha
+    label, pr_url = _resolve_pr(subject, sha)
+    pr_dir = _prep_pr_dir(out_dir, label)
+    result = {"_error": f"missing first parent for {sha[:12]}: {err_detail}"}
+    (pr_dir / "summary.txt").write_text(_fmt_summary(pr_url, sha, subject, [], result, False))
+    return label, pr_url, [], subject, result, False
 
 
 def _write_index(
@@ -472,6 +720,18 @@ def _positive_int(ctx, param, value):
     default=None,
     help="path to cbts_touchmap.sqlite; enables the coverage tier (Tier 2) in `cbts.command main`",
 )
+@click.option(
+    "--native-mode",
+    type=click.Choice(NATIVE_MODES),
+    default=DEFAULT_NATIVE_MODE,
+    help=f"forwarded to `cbts.command main --native-mode` (default: {DEFAULT_NATIVE_MODE})",
+)
+@click.option(
+    "--check-db-drift",
+    is_flag=True,
+    help="populate non-empty DB-to-base drift diagnostics in replay metadata "
+    "(native replay still requires the opened DB commit to equal the replay base)",
+)
 @click.option("--out", default="cbts_dryrun", help="output directory (default: cbts_dryrun)")
 @click.option(
     "--repo-root",
@@ -487,6 +747,8 @@ def main(
     shas_opt,
     range_expr,
     coverage_db,
+    native_mode,
+    check_db_drift,
     out,
     repo_root,
     keep_stale,
@@ -509,6 +771,8 @@ def main(
             out,
             repo_root,
             keep_stale,
+            native_mode=native_mode,
+            check_db_drift=check_db_drift,
         )
     )
 
@@ -524,6 +788,8 @@ def _run(
     out,
     repo_root,
     keep_stale,
+    native_mode: str = DEFAULT_NATIVE_MODE,
+    check_db_drift: bool = False,
 ) -> int:
     repo = Path(repo_root).resolve()
     if not (repo / GROOVY_REL).exists():
@@ -531,6 +797,7 @@ def _run(
         return 2
 
     # Coverage tier is opt-in: it needs a separately downloaded touch DB.
+    db_commit: Optional[str] = None
     if coverage_db:
         print(f"coverage tier ON (merged with rules) via {coverage_db}", file=sys.stderr)
     else:
@@ -558,7 +825,9 @@ def _run(
     if range_expr:
         print(f"Replaying cumulative range: {range_expr}", file=sys.stderr)
         try:
-            row = _replay_range(repo, range_expr, out_dir, coverage_db)
+            row = _replay_range(
+                repo, range_expr, out_dir, coverage_db, native_mode, db_commit, check_db_drift
+            )
         except subprocess.CalledProcessError as e:
             print(f"git error: {e.stderr.strip()}", file=sys.stderr)
             return 1
@@ -573,7 +842,18 @@ def _run(
         else:
             all_shas = _walk_commits(repo, ref, window)
             if filter_mode == "tests-only":
-                shas = [s for s in all_shas if _is_tests_only(_list_changed_files(repo, s))]
+                shas = []
+                for s in all_shas:
+                    try:
+                        if _is_tests_only(_list_changed_files(repo, s)):
+                            shas.append(s)
+                    except subprocess.CalledProcessError as e:
+                        err = e.stderr.strip() or "missing parent at root or shallow boundary"
+                        print(
+                            f"  {s[:8]}: missing parent ({err}); continuing window",
+                            file=sys.stderr,
+                        )
+                        rows.append(_record_missing_parent_error(repo, out_dir, s, err))
             else:
                 shas = all_shas
             if limit is not None:
@@ -586,9 +866,16 @@ def _run(
             )
         for sha in shas:
             try:
-                row = _replay_one(repo, sha, out_dir, coverage_db)
+                row = _replay_one(
+                    repo, sha, out_dir, coverage_db, native_mode, db_commit, check_db_drift
+                )
             except subprocess.CalledProcessError as e:
-                print(f"  {sha[:8]}: git error: {e.stderr.strip()}", file=sys.stderr)
+                err = e.stderr.strip() or "missing parent at root or shallow boundary"
+                print(
+                    f"  {sha[:8]}: missing parent or git error ({err}); continuing",
+                    file=sys.stderr,
+                )
+                rows.append(_record_missing_parent_error(repo, out_dir, sha, err))
                 continue
             rows.append(row)
             label, _, _, _, result, _ = row

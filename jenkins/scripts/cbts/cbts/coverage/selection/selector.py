@@ -17,10 +17,17 @@ from __future__ import annotations
 
 import ast
 import shlex
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from cbts.coverage.selection.native_file_selector import (
+    DEFAULT_NATIVE_MODE,
+    NATIVE_MODES,
+    has_unified_hunk,
+    select_native_files_with_meta,
+    snapshot_drift_files,
+)
 from cbts.coverage.selection.pytest_change_analysis import PytestImpactIndex
 from cbts.coverage.selection.python_change_analysis import (
     ImportTarget,
@@ -82,10 +89,15 @@ class CoverageSelector:
         min_funcs: int = _MIN_FUNCS,
         untrusted_stage_markers: tuple[str, ...] = _UNTRUSTED_STAGE_MARKERS,
         no_data_policy: str = DEFAULT_NO_DATA_POLICY,
+        native_mode: str = DEFAULT_NATIVE_MODE,
+        drift_changed_files: Iterable[str] | None = None,
         read_source: Callable[[str], str | None] | None = None,
         external_references: Callable[[str, set[str]], set[str]] | None = None,
         external_reference_paths: Callable[[str, set[str]], dict[str, set[str]]] | None = None,
+        groovy_stages: Mapping[str, object] | None = None,
     ) -> None:
+        if native_mode not in NATIVE_MODES:
+            raise ValueError(f"Unsupported native_mode={native_mode!r}; expected {NATIVE_MODES}")
         self.db = db
         self.repo_root = Path(repo_root)
         self._worker_sentinel = worker_sentinel
@@ -93,17 +105,37 @@ class CoverageSelector:
         self._min_funcs = min_funcs
         self._untrusted_stage_markers = untrusted_stage_markers
         self._no_data_policy = no_data_policy
+        self._native_mode = native_mode
+        if (
+            groovy_stages is None
+            and (gf_def := self.repo_root / "jenkins" / "L0_Test.groovy").is_file()
+        ):
+            from cbts.blocks import parse_stages_from_groovy
+
+            groovy_stages = parse_stages_from_groovy(gf_def, include_post_merge=True)
+        self._groovy_stages = groovy_stages
+        snap_drift, drift_err = snapshot_drift_files(drift_changed_files)
+        self._drift_changed_files: frozenset[str] | tuple[str, ...] | None = (
+            ("",) if "malformed" in drift_err else snap_drift
+        )
         # Defaults to the checkout; callers explaining a past commit inject their own.
         self._read_source = read_source or self._read_head
-        if external_references is None and external_reference_paths is None:
+        self._needs_default_ref_index = (
+            external_references is None and external_reference_paths is None
+        )
+        self._external_references = external_references
+        self._external_reference_paths = external_reference_paths
+        self._pytest_impact: PytestImpactIndex | None = None
+        self._untrusted: set[str] | None = None
+
+    def _ensure_python_indices(self) -> None:
+        if self._needs_default_ref_index:
             reference_index = RepositoryReferenceIndex(self.repo_root)
             self._external_references = reference_index.external_references
             self._external_reference_paths = reference_index.external_reference_paths
-        else:
-            self._external_references = external_references
-            self._external_reference_paths = external_reference_paths
-        self._pytest_impact = PytestImpactIndex(self.repo_root)
-        self._untrusted: set[str] | None = None
+            self._needs_default_ref_index = False
+        if self._pytest_impact is None:
+            self._pytest_impact = PytestImpactIndex(self.repo_root)
 
     def untrusted_tests(self) -> set[str]:
         """Stage-prefixed tests with incomplete-looking capture (cached, DB-wide)."""
@@ -132,6 +164,8 @@ class CoverageSelector:
         selection_diffs: dict[str, str] | None = None,
     ) -> tuple[set[str], list[str], list[str], list[str], str | None]:
         """Return impacted tests, diagnostics, and an optional decline reason."""
+        self._ensure_python_indices()
+        assert self._pytest_impact is not None
         impacted: set[str] = set()
         no_data: set[str] = set()
         caller_bounded: set[str] = set()
@@ -140,8 +174,8 @@ class CoverageSelector:
             cf = canon(path)
             diff = diffs.get(path) or ""
             source = self._read_source(path)
-            if not diff.strip() or source is None:
-                # Patch omitted (binary / renamed / oversized): the changed scope is unknown.
+            if not has_unified_hunk(diff) or source is None:
+                # Patch omitted (binary / renamed / mode-only / oversized): the changed scope is unknown.
                 no_diff.append(path)
                 return (
                     impacted,
@@ -555,20 +589,129 @@ class CoverageSelector:
         selection_diffs: dict[str, str] | None = None,
     ) -> CoverageResult:
         """Resolve impact from raw source images and optional executable selection diffs."""
+        if callable(meta_fn := getattr(self.db, "meta", None)):
+            for bad_k in ("cbts_provenance_conflict", "diagnostic_only", "spool_only"):
+                if meta_fn(bad_k) == "1":
+                    return CoverageResult(ok=False, reason=f"unusable touch database ({bad_k})")
+        python_files: list[str] = []
+        native_files: list[str] = []
         for path in residual_files:
-            if not path.endswith(".py"):
+            if path.endswith(".py"):
+                python_files.append(path)
+            elif self._native_mode == "off":
                 return CoverageResult(ok=False, reason=f"non-Python residual file: {path}")
+            else:
+                native_files.append(path)
+
+        unver_gen_py_hit = False
+        unver_gen_archs: set[str] = set()
+        for path in python_files:
             cf = canon(path)
+            if self._native_mode != "off":
+                if self._drift_changed_files and (
+                    native_files or cf.startswith("scripts/") or "/csrc/" in cf
+                ):
+                    return CoverageResult(
+                        ok=False,
+                        reason=f"native_db_drift_conflict: {sorted(self._drift_changed_files)[0]}",
+                    )
+                has_nat_db = bool(
+                    callable(hn := getattr(self.db, "has_native_file_v1", None)) and hn()
+                )
+                vm_fn = getattr(self.db, "has_valid_native_veto_meta", None)
+                valid_nat_meta = bool(vm_fn()) if callable(vm_fn) else has_nat_db
+                dl_fn = getattr(self.db, "native_dlopen_initializer_files", None)
+                dl_in = set(dl_fn()) if (valid_nat_meta and callable(dl_fn)) else set()
+                ug_fn = getattr(self.db, "native_unverified_gen_archs", None)
+                unver_gen_archs |= set(ug_fn()) if (valid_nat_meta and callable(ug_fn)) else set()
+                tf = (
+                    self.db.toolchain_facts()
+                    if (has_nat_db and hasattr(self.db, "toolchain_facts"))
+                    else None
+                )
+                if self.repo_root is not None:
+                    from cbts.coverage.collection.toolchain_probe import (
+                        get_cached_repo_facts,
+                        merge_toolchain_facts,
+                    )
+
+                    if self.repo_root.is_dir():
+                        tf = merge_toolchain_facts(tf, get_cached_repo_facts(str(self.repo_root)))
+                if cf in dl_in or (tf is not None and cf in tf.generator_script_inputs):
+                    return CoverageResult(
+                        ok=False, reason=f"native_generator_input_changed: {path}"
+                    )
+                if unver_gen_archs:
+                    if "*" in unver_gen_archs:
+                        return CoverageResult(
+                            ok=False, reason=f"native_unverified_generator_input: {path}"
+                        )
+                    unver_gen_py_hit = True
             if not self.db.file_has_touch_rows(cf):
                 return CoverageResult(
                     ok=False, reason=f"zero-touch residual file (new/uninstrumented): {path}"
                 )
 
-        impacted_tests, no_data_funcs, caller_bounded_funcs, no_diff_files, decline = (
-            self._impacted_tests(residual_files, diffs, selection_diffs)
-        )
-        if decline is not None:
-            return CoverageResult(ok=False, reason=decline, no_diff_files=no_diff_files)
+        impacted_tests: set[str] = set()
+        no_data_funcs: list[str] = []
+        caller_bounded_funcs: list[str] = []
+        no_diff_files: list[str] = []
+
+        if python_files:
+            py_impacted, no_data_funcs, caller_bounded_funcs, no_diff_files, decline = (
+                self._impacted_tests(python_files, diffs, selection_diffs)
+            )
+            if decline is not None:
+                return CoverageResult(ok=False, reason=decline, no_diff_files=no_diff_files)
+            impacted_tests |= py_impacted
+
+        excluded_skippable_families: set[str] = set()
+        if unver_gen_py_hit and unver_gen_archs:
+            from cbts.coverage.selection.touch_db import infer_stage_host_arch
+
+            cand_stages = {*(self._groovy_stages or ()), *self.db.known_by_family()}
+            excluded_skippable_families.update(
+                stage_family(sn_g)
+                for sn_g in cand_stages
+                if not (ha_g := infer_stage_host_arch(sn_g, self._groovy_stages))
+                or ha_g in unver_gen_archs
+            )
+        if native_files:
+            if self._native_mode != "off":
+                vm_n = getattr(self.db, "has_valid_native_veto_meta", None)
+                ug_n = getattr(self.db, "native_unverified_gen_archs", None)
+                if (
+                    callable(ug_n)
+                    and (bool(vm_n()) if callable(vm_n) else False)
+                    and "*" in set(ug_n())
+                ):
+                    return CoverageResult(ok=False, reason="native_unverified_generator_input")
+            native_impacted, matched_native_files, native_decline = select_native_files_with_meta(
+                native_files,
+                diffs,
+                db=self.db,
+                read_source=self._read_source,
+                drift_files=self._drift_changed_files,
+                groovy_stages=self._groovy_stages,
+            )
+            if native_decline is not None:
+                nd_files = (
+                    [p for p in native_files if not (diffs.get(p) or "").strip()]
+                    if native_decline.startswith("native_no_diff:")
+                    else []
+                )
+                return CoverageResult(ok=False, reason=native_decline, no_diff_files=nd_files)
+            impacted_tests |= native_impacted
+            if callable(up_fn := getattr(self.db, "native_unresolved_portal_cases", None)):
+                named_portals, empty_portal_stages = up_fn()
+                impacted_tests |= set(named_portals)
+                excluded_skippable_families.update(
+                    stage_family(st) for st in empty_portal_stages if st
+                )
+            if callable(ct_fn := getattr(self.db, "native_collection_time_stages", None)):
+                excluded_skippable_families.update(
+                    stage_family(st) for st in ct_fn(matched_native_files) if st
+                )
 
         impacted: dict[str, set[str]] = {}
         for test in impacted_tests:
@@ -580,6 +723,8 @@ class CoverageSelector:
         skippable: dict[str, set[str]] = {}
         n_untrusted = 0
         for family, known_nodeids in self.db.known_by_family().items():
+            if family in excluded_skippable_families:
+                continue
             imp = impacted.get(family, set())
             keep_untrusted = {n for n in known_nodeids if f"{family}/{n}" in untrusted}
             n_untrusted += len(keep_untrusted - imp)

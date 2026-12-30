@@ -634,10 +634,11 @@ def test_overflow_sibling_protection_periodic_readiness_and_aggregate_remerge(
         } <= untrusted
         assert "RTXPro6000D-PyTorch-1/t.py::case_ok" not in untrusted
         assert db.native_covered_stages() == frozenset({"RTXPro6000D-PyTorch-1"})
-        {
+        two_splits = {
             "RTXPro6000D-PyTorch-1": Stage("RTXPro6000D-PyTorch-1", "l0_rtx", "x86", 1, 2),
             "RTXPro6000D-PyTorch-2": Stage("RTXPro6000D-PyTorch-2", "l0_rtx", "x86", 2, 2),
         }
+        assert db.native_covered_stage_families(groovy_stages=two_splits) == frozenset()
 
     out_per_cli = tmp_path / "per_cli.sqlite"
     _run_report(periodic_only / ".cbtscov.*.sqlite", out_per_cli, graphs=(gp,))
@@ -818,9 +819,14 @@ def test_overflow_sibling_protection_periodic_readiness_and_aggregate_remerge(
     ).save_json_gz(ga_unv_p)
     unv_step1 = tmp_path / "unv_step1.sqlite"
     _run_report(x86_dir / ".cbtscov.*.sqlite", unv_step1, graphs=(ga_unv_p,))
+    from cbts.coverage.selection.selector import CoverageSelector
 
     with TouchDB.open(unv_step1) as db_u1:
         assert {"cpp/kx.cu", "scripts/gen_unver.py"} <= db_u1.native_dlopen_initializer_files()
+        sel_on = CoverageSelector(db_u1, tmp_path, native_mode="enabled").decide(
+            ["scripts/gen_unver.py"], {"scripts/gen_unver.py": "@@ -1 +1 @@\n-x=1\n+x=2\n"}
+        )
+        assert not sel_on.ok and "native_generator_input_changed" in sel_on.reason
     unv_fuse = tmp_path / "unv_fuse.sqlite"
     _run_report(agg_x, unv_fuse, graphs=(ga_unv_p,))
     with TouchDB.open(unv_fuse) as db_uf:
@@ -843,6 +849,11 @@ def test_overflow_sibling_protection_periodic_readiness_and_aggregate_remerge(
     ).save_json_gz(ga_star_p)
     unv_star = tmp_path / "unv_star.sqlite"
     _run_report(x86_dir / ".cbtscov.*.sqlite", unv_star, graphs=(ga_star_p,))
+    with TouchDB.open(unv_star) as db_us:
+        sel_st = CoverageSelector(db_us, tmp_path, native_mode="enabled").decide(
+            ["scripts/unlisted_gen.py"], {"scripts/unlisted_gen.py": "@@ -1 +1 @@\n-x=1\n+x=2\n"}
+        )
+        assert not sel_st.ok and "native_unverified_generator_input" in sel_st.reason
     with TouchDB.open(agg_x) as db_ax0, TouchDB.open(agg_a) as db_aa0:
         x86_st0 = next(iter(db_ax0.native_covered_stages()))
         arm_st0 = next(iter(db_aa0.native_covered_stages()))
@@ -884,6 +895,16 @@ def test_overflow_sibling_protection_periodic_readiness_and_aggregate_remerge(
     with TouchDB.open(f04_out) as db_f04:
         assert not db_f04.has_native_file_v1() and not db_f04.has_valid_native_veto_meta()
         assert db_f04.meta("diagnostic_only") != "1"
+        assert (
+            CoverageSelector(db_f04, tmp_path, native_mode="off")
+            .decide(
+                ["tensorrt_llm/mod_0.py"],
+                {
+                    "tensorrt_llm/mod_0.py": "@@ -1,2 +1,2 @@\n def fn_0():\n-    return 1\n+    return 2\n"
+                },
+            )
+            .ok
+        )
 
     # Python `trtllm::*` custom_op `<native_portal>` preserved across aggregate re-merge +
     # secondary `merge_databases` on `cbts_cuda_dlsym='0'` + `unverified_generated_input` on
@@ -908,6 +929,22 @@ def test_overflow_sibling_protection_periodic_readiness_and_aggregate_remerge(
     _run_report(agg_pyop, agg_pyop_re)
     with TouchDB.open(agg_pyop_re) as db_pr:
         assert "DGX_H100-PyTorch-1" in db_pr.native_covered_stages()
+    with TouchDB.open(unv_fuse) as db_uf2:
+        sel_ph = CoverageSelector(
+            db_uf2,
+            tmp_path,
+            native_mode="enabled",
+            groovy_stages={
+                "DGX_H100-PyTorch-1": Stage("DGX_H100-PyTorch-1", "l0_h", "x86", 1, 1),
+                "GB10-PyTorch-1": Stage("GB10-PyTorch-1", "l0_g", "sbsa", 1, 1),
+            },
+        ).decide(
+            ["tensorrt_llm/mod_0.py"],
+            {
+                "tensorrt_llm/mod_0.py": "@@ -1,2 +1,2 @@\n def fn_0():\n-    return 1\n+    return 2\n"
+            },
+        )
+        assert "GB10-PyTorch" not in sel_ph.skippable
     dl0_a, dl0_b = tmp_path / "dl0_a.sqlite", tmp_path / "dl0_b.sqlite"
     for p_dl0 in (dl0_a, dl0_b):
         _write_leaf(
@@ -1235,7 +1272,13 @@ def test_v3_spool_truncation_torch_readiness_compaction_provenance_and_partial_r
     _run_report(mix_d / "agg_*.sqlite", partial_fused)
     with TouchDB.open(partial_fused) as db_pf:
         assert db_pf.has_native_file_v1()
-        {"DGX_H100-PyTorch-1": Stage("DGX_H100-PyTorch-1", "l0_h100", "x86", 1, 1)}
+        partial_groovy = {"DGX_H100-PyTorch-1": Stage("DGX_H100-PyTorch-1", "l0_h100", "x86", 1, 1)}
+        assert db_pf.native_covered_stages(groovy_stages=partial_groovy) == frozenset(
+            {"DGX_H100-PyTorch-1", "GH200-SimOnX86-1"}
+        )
+        assert db_pf.native_covered_stage_families(groovy_stages=partial_groovy) == frozenset(
+            {"DGX_H100-PyTorch"}
+        )
 
     compacted_a = tmp_path / "compacted_a.sqlite"
     merge_databases([mix_d / "agg_h100.sqlite"], compacted_a).close()
@@ -1258,6 +1301,8 @@ def test_meta_ops_loose_leaf_guard_mpi_unknown_and_stage_alias_veto(
         _iter_host_subgraphs,
         merge_to_sqlite,
     )
+    from cbts.coverage.selection.native_file_selector import select_native_files
+    from cbts.coverage.selection.selector import CoverageSelector
     from cbts.coverage.selection.touch_db import stage_family
 
     assert stage_family("L0_Single-PyTorch-cbts") == "L0_Single-PyTorch"
@@ -1297,10 +1342,31 @@ def test_meta_ops_loose_leaf_guard_mpi_unknown_and_stage_alias_veto(
     monkeypatch.setenv("GIT_COMMIT", _SHA_A)
     meta_db = tmp_path / "meta_out.sqlite"
     _run_report(meta_dir / ".cbtscov.*.sqlite", meta_db, graphs=(g_meta,))
+    cpp_src = "int f(int x) {\n    return x + 2;\n}\n"
+    cpp_diff = "@@ -1,3 +1,3 @@\n int f(int x) {\n-    return x + 1;\n+    return x + 2;\n }\n"
     with TouchDB.open(meta_db) as tdb:
         assert tdb.tests_touching_file("cpp/alltoallOp.cpp") == set()
         assert tdb.tests_touching_file_for_retention("cpp/alltoallOp.cpp") == {
             "DGX_H100-PyTorch-1/t.py::t_helix_meta_shape"
+        }
+        imp_a2a, dec_a2a = select_native_files(
+            ["cpp/alltoallOp.cpp"],
+            {"cpp/alltoallOp.cpp": cpp_diff},
+            db=tdb,
+            read_source=lambda _p: cpp_src,
+            drift_files=set(),
+        )
+        assert not imp_a2a and dec_a2a == "native_zero_recorded_tests: cpp/alltoallOp.cpp"
+        imp_dit, dec_dit = select_native_files(
+            ["cpp/fusedDiTQKNormRopeOp.cpp"],
+            {"cpp/fusedDiTQKNormRopeOp.cpp": cpp_diff},
+            db=tdb,
+            read_source=lambda _p: cpp_src,
+            drift_files=set(),
+        )
+        assert dec_dit is None and imp_dit == {
+            "DGX_H100-PyTorch-1/t.py::t_dit_gpu",
+            "DGX_H100-PyTorch-1/t.py::t_dit_meta",
         }
 
     # Copied loose leaf wildcard `leaf_*.sqlite` is diagnostic_only and cannot overwrite usable DB or prune Python
@@ -1323,8 +1389,14 @@ def test_meta_ops_loose_leaf_guard_mpi_unknown_and_stage_alias_veto(
     repo_py = tmp_path / "repo_py"
     (repo_py / "tensorrt_llm").mkdir(parents=True)
     (repo_py / "tensorrt_llm/a.py").write_text("def fa(x):\n    return x + 2\n", "utf-8")
+    py_diff = "@@ -1,2 +1,2 @@\n def fa(x):\n-    return x + 1\n+    return x + 2\n"
     with TouchDB.open(loose_w) as ldb:
         assert not ldb.has_native_file_v1() and ldb.collection_commit() is None
+        assert (
+            not CoverageSelector(ldb, repo_py, native_mode="off")
+            .decide(["tensorrt_llm/a.py"], {"tensorrt_llm/a.py": py_diff})
+            .ok
+        )
 
     # Subgraph incomplete_host_reason preservation across shards and digest empty-value invariance
     g_inc = NativeBuildGraph(
@@ -1358,6 +1430,7 @@ def test_torch_probe_taint_isolation_c_subproc_tag_provenance_and_dlsym_stage_ga
         _compute_native_stage_readiness,
         merge_to_sqlite,
     )
+    from cbts.coverage.selection.native_file_selector import select_native_files
 
     # `native_torch_probe_unready` taints native readiness but not Python `incomplete_capture_tests`
     py_leaf = tmp_path / ".cbtscov.py_taint.sqlite"
@@ -1492,11 +1565,31 @@ def test_torch_probe_taint_isolation_c_subproc_tag_provenance_and_dlsym_stage_ga
     )
     km_db = tmp_path / "km_out.sqlite"
     _run_report(km_dir / ".cbtscov.*.sqlite", km_db, graphs=(gx,))
-    _cu_s, _cu_d = (
+    cu_s, cu_d = (
         "void k() {\n    int x = 2;\n}\n",
         "@@ -1,3 +1,3 @@\n void k() {\n-    int x = 1;\n+    int x = 2;\n }\n",
     )
     with TouchDB.open(km_db) as t_km:
+        assert select_native_files(
+            ["cpp/stale.cu"],
+            {"cpp/stale.cu": cu_d},
+            db=t_km,
+            read_source=lambda _: cu_s,
+            drift_files=set(),
+        ) == (
+            set(),
+            "native_zero_recorded_tests: cpp/stale.cu",
+        )
+        assert select_native_files(
+            ["cpp/active.cu"],
+            {"cpp/active.cu": cu_d},
+            db=t_km,
+            read_source=lambda _: cu_s,
+            drift_files=set(),
+        ) == (
+            {"DGX_H100-PyTorch-1/t.py::t_replace", "DGX_H100-PyTorch-1/t.py::t_other"},
+            None,
+        )
         assert "DGX_H100-PyTorch-1/t.py::t_replace" in t_km.tests_touching_file_for_retention(
             "cpp/stale.cu"
         )

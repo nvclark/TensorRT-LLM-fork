@@ -1188,11 +1188,38 @@ def test_prepare_preserves_final_report_architectures(
         "drift_status": "ahead",
     }
     output_dir = tmp_path / "prepared"
+    real_validate = artifact.validate_database
+    real_sha1 = artifact.database_sha1
+    helper_ops: list[tuple[str, Path, bool, bool]] = []
+
+    def _spy_validate(db_path: Path) -> None:
+        helper_ops.append(
+            (
+                "validate",
+                Path(db_path),
+                (output_dir / artifact.DB_NAME).exists(),
+                (output_dir / artifact.META_NAME).exists(),
+            )
+        )
+        real_validate(db_path)
+
+    def _spy_sha1(db_path: Path) -> str:
+        helper_ops.append(
+            (
+                "sha1",
+                Path(db_path),
+                (output_dir / artifact.DB_NAME).exists(),
+                (output_dir / artifact.META_NAME).exists(),
+            )
+        )
+        return real_sha1(db_path)
 
     with (
         mock.patch.object(artifact, "merge_base", return_value="pr-base"),
         mock.patch.object(artifact, "select_tarball", return_value=selection) as select,
         mock.patch.object(artifact, "_patch_apply_status", return_value="clean") as apply,
+        mock.patch.object(artifact, "validate_database", side_effect=_spy_validate),
+        mock.patch.object(artifact, "database_sha1", side_effect=_spy_sha1),
     ):
         ready = artifact.prepare(str(output_dir), "pr-head", ["tensorrt_llm/source.py"])
 
@@ -1212,6 +1239,10 @@ def test_prepare_preserves_final_report_architectures(
     assert dest.name == _ARCHIVE
     assert dest.parent.parent == output_dir
     assert not dest.parent.exists()
+    assert [op for op, _, _, _ in helper_ops] == ["validate", "sha1"]
+    assert helper_ops[0][1] == helper_ops[1][1] == dest.parent / artifact.DB_NAME
+    assert helper_ops[0][1] != Path(ready["path"])
+    assert helper_ops[0][2:] == (False, False) and helper_ops[1][2:] == (False, False)
     assert _tests_in(ready["path"]) == _ARCHIVED_TESTS
     assert json.loads(Path(ready["meta"]).read_text()) == selection
 
@@ -1233,6 +1264,7 @@ def test_prepare_rejects_invalid_final_report(
     output_dir = tmp_path / "out"
     assert artifact.prepare(str(output_dir), _PR_HEAD, ["tensorrt_llm/source.py"]) is None
     assert not (output_dir / artifact.DB_NAME).exists()
+    assert not (output_dir / artifact.META_NAME).exists()
 
 
 def _end_a_download_of_the_newest_build(
@@ -1255,10 +1287,16 @@ def test_prepare_declines_when_a_probed_download_fails(
     capfd: pytest.CaptureFixture[str],
 ) -> None:
     _end_a_download_of_the_newest_build(helper_stub, monkeypatch, tmp_path, 4)
+    cov_dir = tmp_path / "cbts_cov"
+    cov_dir.mkdir()
+    older_db = cov_dir / artifact.DB_NAME
+    older_db.write_bytes(b"older-sqlite-bytes")
 
-    ready = artifact.prepare(str(tmp_path / "cbts_cov"), "b" * 40, ["tensorrt_llm/source.py"])
+    ready = artifact.prepare(str(cov_dir), "b" * 40, ["tensorrt_llm/source.py"])
 
     assert ready is None
+    assert older_db.read_bytes() == b"older-sqlite-bytes"
+    assert not (cov_dir / artifact.META_NAME).exists()
     # Build 3 is selected, and nothing is asked about build 2, though it is complete.
     assert helper_stub.reads == [
         _exists_read(3, _ARCHIVE),
