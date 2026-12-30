@@ -86,7 +86,7 @@ top-level directories when the configured include patterns name literal top-leve
 
 `isCbtsStage()` in `jenkins/L0_Test.groovy` gates each stage on that flag plus:
 
-- not a perf stage, a Ray stage (`-Ray-` in the name), or a TensorRT / CPP stage
+- not a perf stage, a Ray stage (`-Ray-` in the name), a TensorRT / CPP stage, or a non-wheel / standalone stage (`PackageSanityCheck`, `-Sanity-Test`, `single-device`, `llvm`, `AgentFlow`, `Build_Docs`)
 - single-GPU and single-node multi-GPU stages, including pre-merge-labeled stages run there
 - multi-node stages remain excluded
 - not listed in `CBTS_EXCLUDE_STAGES`
@@ -343,11 +343,18 @@ CBTS_DIR="$(pwd)/jenkins/scripts/cbts"
 COV_DIR="${CBTS_DIR}/cbts/coverage/collection"
 export TRTLLM_WHEEL_PATH=/usr/local/lib/python3.12/dist-packages
 export JOB_WORKSPACE=/tmp/cbts_smoke STAGE_NAME=smoke
+export CBTS_STAGE="${STAGE_NAME}" CBTS_PROCESS_ROLE=outer_pytest CBTS_EXPECTED_COMMIT="$(git rev-parse HEAD)"
 "${COV_DIR}/make_coveragerc.sh"
 export PYTHONPATH="${CBTS_DIR}/cbts_injectors:${CBTS_DIR}:${PYTHONPATH:-}"
 export CBTS_COVERAGE_CONFIG="${JOB_WORKSPACE}/.coveragerc"
-export CBTS_STAGE="${STAGE_NAME}" CBTS_PROCESS_ROLE=outer_pytest
+if [[ -f /tmp/cbts_native/libcbts_cuda_hook.so ]]; then
+    export LD_PRELOAD="/tmp/cbts_native/libcbts_cuda_hook.so${LD_PRELOAD:+:${LD_PRELOAD}}"
+fi
+if [[ -f /tmp/cbts_native/_cbts_torch_dispatch.so ]]; then
+    export CBTS_TORCH_DISPATCH_SO="/tmp/cbts_native/_cbts_torch_dispatch.so"
+fi
 cd tests/integration/defs
 pytest -p cbts_plugin -vs "accuracy/test_llm_api_pytorch.py::TestQwen3_6_35B_A3B::test_nvfp4_w4a16"
-cd "${JOB_WORKSPACE}" && PYTHONPATH="${CBTS_DIR}" python3 -m cbts.command coverage collection pystart-report --glob '.cbtscov.smoke*.sqlite'
+cd "${JOB_WORKSPACE}" && PYTHONPATH="${CBTS_DIR}" python3 -m cbts.command coverage collection pystart-report --glob '.cbtscov.*.sqlite' --out-sqlite smoke_touchmap.sqlite
+python3 -c 'import sqlite3; c=sqlite3.connect("smoke_touchmap.sqlite"); rows=c.execute("SELECT p.id, d.key, d.value FROM process p LEFT JOIN process_diagnostic d ON d.process_id=p.id AND d.key LIKE '\''cbts_%'\'' WHERE p.uid NOT LIKE '\''%/cbts_native_spool/%'\'' AND NOT EXISTS (SELECT 1 FROM process_diagnostic da WHERE da.process_id=p.id AND da.key='\''cbts_auxiliary'\'' AND da.value='\''1'\'')").fetchall(); by_p={}; [by_p.setdefault(p,{}) if k is None else by_p.setdefault(p,{}).update({k:v}) for p,k,v in rows]; assert by_p and all(d.get("cbts_native_final")=="1" and d.get("cbts_cuda_probe")=="1" and not (d.get("cbts_torch_imported")=="1" and d.get("cbts_torch_probe")!="1") for d in by_p.values()), by_p'
 ```

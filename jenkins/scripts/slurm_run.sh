@@ -93,6 +93,26 @@ else
     sleep 30
 fi
 
+# Non-CBTS stages have an empty rcfile. Resolve the image's preload entries on the worker.
+if [ -s "${coverageConfigFile:-}" ]; then
+    _cbts_expected_commit="${gitlabCommit:-}"
+    if [ -z "$_cbts_expected_commit" ] && [ -e "$llmSrcNode/.git" ]; then
+        _cbts_expected_commit=$(git -C "$llmSrcNode" rev-parse HEAD 2>/dev/null || true)
+    fi
+    export CBTS_EXPECTED_COMMIT="$_cbts_expected_commit"
+    export CBTS_BUILD_COMMIT="$_cbts_expected_commit"
+    export CBTS_EXTERNAL_WHEEL="${CBTS_EXTERNAL_WHEEL:-${skipInstallWheel:-false}}"
+    export CBTS_NATIVE_SPOOL_ZERO_HIT=1
+    while IFS= read -r entry; do
+        case "$entry" in
+            LD_PRELOAD=*|CBTS_TORCH_DISPATCH_SO=*) export "$entry" ;;
+        esac
+    done < <(
+        PYTHONPATH="$llmSrcNode/jenkins/scripts/cbts${PYTHONPATH:+:$PYTHONPATH}" \
+            python3 -m cbts.coverage.collection.native_runtime "$llmSrcNode" || true
+    )
+fi
+
 # Library path + UCX/PMIx fixups shared with the disagg cache-transceiver
 # precheck (slurm_precheck_run.sh) -- keeping them in one place guarantees the
 # precheck observes the same network environment as the real test steps.
@@ -111,6 +131,9 @@ echo "Full Command: $pytestCommand"
 # single-node srun environment.
 # TODO: check if we can take advantage of --export=None arg when execute srun instead
 # of unset them in the script
+if [ "${SLURM_NTASKS:-0}" -gt 1 ]; then
+    export CBTS_SLURM_NTASKS="${SLURM_NTASKS}"
+fi
 if [ "${SLURM_JOB_NUM_NODES:-1}" -eq 1 ] || \
    [ "${DISAGG_SERVING_TYPE:-}" == "BENCHMARK" ] || \
    [ "${DISAGG_SERVING_TYPE:-}" == "DISAGG_SERVER" ]; then

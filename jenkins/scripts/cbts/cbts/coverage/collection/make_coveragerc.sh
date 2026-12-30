@@ -31,6 +31,15 @@ if [[ ! -f "${TEMPLATE_FILE}" ]]; then
 fi
 
 mkdir -p "${JOB_WORKSPACE}"
+CBTS_OUTER_DIR="$(cd "${TEMPLATE_DIR}/../../.." && pwd)"
+REPO_ROOT="$(cd "${CBTS_OUTER_DIR}/../../.." && pwd)"
+if [[ "${CBTS_REQUIRE_NATIVE_PROBES:-0}" == "1" ]]; then
+    PYTHONPATH="${CBTS_OUTER_DIR}${PYTHONPATH:+:$PYTHONPATH}" \
+        python3 -m cbts.coverage.collection.native_runtime "${REPO_ROOT}" >/dev/null
+else
+    PYTHONPATH="${CBTS_OUTER_DIR}${PYTHONPATH:+:$PYTHONPATH}" \
+        python3 -m cbts.coverage.collection.native_runtime "${REPO_ROOT}" >/dev/null || true
+fi
 
 sed \
     -e "s|@TRTLLM_WHEEL_PATH@|${TRTLLM_WHEEL_PATH}|g" \
