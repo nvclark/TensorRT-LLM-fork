@@ -177,6 +177,11 @@ set(TRTLLM_VERSION_H_INCLUDE_DIR
 configure_file(
   cmake/templates/version.h
   "${TRTLLM_VERSION_H_INCLUDE_DIR}/tensorrt_llm/executor/version.h")
+file(
+  WRITE
+  "${TRTLLM_VERSION_H_INCLUDE_DIR}/tensorrt_llm/executor/version.h.cbts_inputs.json"
+  "{\n  \"inputs\": [\n    \"cpp/cmake/templates/version.h\",\n    \"tensorrt_llm/version.py\"\n  ]\n}\n"
+)
 if(NOT TRTLLM_VERSION_H_INCLUDE_DIR STREQUAL
    "${CMAKE_CURRENT_SOURCE_DIR}/include")
   # BEFORE: the configured header must win over a stale in-source copy.

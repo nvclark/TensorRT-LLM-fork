@@ -427,6 +427,27 @@ def generate_fmha_cu(project_dir, venv_python, gen_root=None):
                 os.remove(file_path)
 
     _fmha_generation_stamp(fmha_v2_cu_dir).touch()
+    import json as _cbts_json
+    _repo_r = Path(project_dir).resolve()
+    _src_fmha = _repo_r / "cpp/kernels/fmha_v2"
+    _fmha_exts = (
+        ".h", ".hpp", ".cuh", ".cu", ".c", ".cc", ".cpp", ".cxx", ".inc", ".inl"
+    )
+    _fmha_setup = (
+        {(_src_fmha / "setup.py").resolve().relative_to(_repo_r).as_posix()}
+        if (_src_fmha / "setup.py").is_file() else set()
+    )
+    _fmha_ins = sorted({
+        _p.resolve().relative_to(_repo_r).as_posix()
+        for _sub in ("src", "train_ops")
+        if (_src_fmha / _sub).is_dir()
+        for _p in (_src_fmha / _sub).rglob("*")
+        if _p.is_file() and _p.suffix in _fmha_exts
+    } | _fmha_setup)
+    for _gdir in (cubin_dir, fmha_v2_cu_dir):
+        (_gdir / ".cbts_inputs.json").write_text(
+            _cbts_json.dumps({"inputs": _fmha_ins}, indent=2) + "\n", encoding="utf-8"
+        )
 
 
 def create_cuda_stub_links(cuda_stub_dir: str, missing_libs: list[str]) -> str:
@@ -1253,6 +1274,35 @@ def main(*,
             (build_dir /
              CONFIGURE_FINGERPRINT_FILENAME).write_text(configure_fingerprint +
                                                         "\n")
+            import json as _cbts_cfg_json
+            _ver_h_p = (
+                build_dir / "generated-include/tensorrt_llm/executor/version.h"
+                if out_of_tree
+                else Path(project_dir) / "cpp/include/tensorrt_llm/executor/version.h"
+            )
+            if _ver_h_p.is_file():
+                Path(f"{_ver_h_p}.cbts_inputs.json").write_text(
+                    _cbts_cfg_json.dumps(
+                        {"inputs": ["cpp/cmake/templates/version.h", "tensorrt_llm/version.py"]}, indent=2
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+            _fmha_b = build_dir / "tensorrt_llm/kernels/trtllmGenKernels/fmha"
+            _fmha_exp = (
+                "cpp/tensorrt_llm/kernels/trtllmGenKernels/fmha"
+                "/trtllmGen_fmha_export"
+            )
+            for _kp_n in ("KernelParams.h", "KernelParamsDecl.h"):
+                if (_fmha_b / _kp_n).is_file():
+                    (_fmha_b / f"{_kp_n}.cbts_inputs.json").write_text(
+                        _cbts_cfg_json.dumps(
+                            {"inputs": [f"{_fmha_exp}/{_kp_n}"]},
+                            indent=2,
+                        )
+                        + "\n",
+                        encoding="utf-8",
+                    )
 
         if configure_only:
             return

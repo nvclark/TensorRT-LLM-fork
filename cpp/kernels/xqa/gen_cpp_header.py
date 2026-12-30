@@ -178,3 +178,21 @@ for output_fname, entries in D.items():
 
     with open(entry.output_fname, 'w') as f:
         f.write(output_content)
+
+    import json as _cbts_json
+    _repo_r = Path(__file__).resolve().parents[3]
+    _cbts_ins = []
+    for _ip in (*(Path(e.input_fname) for e in entries), Path(__file__).resolve()):
+        try:
+            _cbts_ins.append(_ip.resolve().relative_to(_repo_r).as_posix())
+        except ValueError:
+            pass
+    if _cbts_ins:
+        _cbts_doc = {
+            "output": os.path.basename(entry.output_fname),
+            "inputs": sorted(set(_cbts_ins)),
+        }
+        Path(f"{entry.output_fname}.cbts_inputs.json").write_text(
+            _cbts_json.dumps(_cbts_doc, indent=2) + "\n",
+            encoding="utf-8",
+        )

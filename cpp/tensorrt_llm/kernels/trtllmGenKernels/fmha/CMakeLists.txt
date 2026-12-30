@@ -42,9 +42,17 @@ file(CREATE_LINK ${CMAKE_CURRENT_SOURCE_DIR}/cuda_ptx
      ${CMAKE_CURRENT_BINARY_DIR}/cuda_ptx SYMBOLIC)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/trtllmGen_fmha_export/KernelParams.h
                ${CMAKE_CURRENT_BINARY_DIR}/KernelParams.h COPYONLY)
+file(
+  WRITE "${CMAKE_CURRENT_BINARY_DIR}/KernelParams.h.cbts_inputs.json"
+  "{\n  \"inputs\": [\n    \"cpp/tensorrt_llm/kernels/trtllmGenKernels/fmha/trtllmGen_fmha_export/KernelParams.h\"\n  ]\n}\n"
+)
 configure_file(
   ${CMAKE_CURRENT_SOURCE_DIR}/trtllmGen_fmha_export/KernelParamsDecl.h
   ${CMAKE_CURRENT_BINARY_DIR}/KernelParamsDecl.h COPYONLY)
+file(
+  WRITE "${CMAKE_CURRENT_BINARY_DIR}/KernelParamsDecl.h.cbts_inputs.json"
+  "{\n  \"inputs\": [\n    \"cpp/tensorrt_llm/kernels/trtllmGenKernels/fmha/trtllmGen_fmha_export/KernelParamsDecl.h\"\n  ]\n}\n"
+)
 
 set(SRC_CPP ${CMAKE_CURRENT_SOURCE_DIR}/fmhaRunner.cpp)
 set(SRC_CU ${CMAKE_CURRENT_SOURCE_DIR}/fmhaReduction.cu)

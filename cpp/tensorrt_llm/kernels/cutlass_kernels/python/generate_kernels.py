@@ -1058,3 +1058,16 @@ if __name__ == "__main__":
 
     # Clean up any leftover files from previous runs
     clean_leftover_files(output_dir, set(file_list))
+
+    import json as _cbts_json
+    from pathlib import Path as _CbtsPath
+    _repo_r = _CbtsPath(__file__).resolve().parents[5]
+    try:
+        _self_rel = _CbtsPath(__file__).resolve().relative_to(_repo_r).as_posix()
+        _outs = sorted(os.path.relpath(f, output_dir).replace("\\", "/") for f in file_list)
+        (_CbtsPath(output_dir) / ".cbts_inputs.json").write_text(
+            _cbts_json.dumps({"inputs": [_self_rel], "outputs": _outs}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    except (OSError, ValueError):
+        pass
