@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import sqlite3
@@ -22,8 +23,15 @@ from collections.abc import Iterable, Mapping, Set
 from pathlib import Path
 from typing import Optional
 
-SCHEMA_VERSION = "5"
+SCHEMA_VERSION = "6"
+SUPPORTED_SCHEMA_VERSIONS = ("5", "6")
 STORAGE_SCHEMA = "compact-v1"
+_REDUCED_META_KEYS = frozenset(
+    (
+        "tests files functions native_schema spool_only diagnostic_only "
+        "cbts_reduced cbts_provenance_conflict commit"
+    ).split()
+)
 
 _CANON_RE = re.compile(r"(?:^|/)(tensorrt_llm/.*)$")
 _INSTALLED_RE = re.compile(r"(?:^|/)(?:site-packages|dist-packages)/(tensorrt_llm/.*)$")
@@ -73,6 +81,12 @@ def canonicalize_path(path: str, repository_root: Optional[str] = None) -> str:
 def _bare_test_id(test: str, stage: str) -> str:
     prefix = f"{stage}/"
     return test[len(prefix) :] if stage and test.startswith(prefix) else test
+
+
+def database_sha1(path: str | os.PathLike[str]) -> str:
+    """Hash a SQLite database in bounded O(1) memory."""
+    with Path(path).open("rb") as stream:
+        return hashlib.file_digest(stream, "sha1").hexdigest()
 
 
 def read_only_uri(path: str | os.PathLike[str]) -> str:
@@ -276,7 +290,7 @@ def _new_database(path: str | os.PathLike[str]) -> sqlite3.Connection:
     output_path = Path(path)
     if output_path.exists():
         output_path.unlink()
-    connection = sqlite3.connect(output_path)
+    connection = sqlite3.connect(output_path.resolve().as_uri(), uri=True)
     _configure_writer(connection)
     _create_schema(connection)
     return connection
@@ -300,7 +314,7 @@ def validate_database(path: str | os.PathLike[str]) -> None:
             if missing:
                 raise ValueError(f"{database_path}: {table} is missing columns: {sorted(missing)}")
         metadata = dict(connection.execute("SELECT key, value FROM meta"))
-        if metadata.get("schema_version") != SCHEMA_VERSION:
+        if metadata.get("schema_version") not in SUPPORTED_SCHEMA_VERSIONS:
             raise ValueError(
                 f"{database_path}: expected schema {SCHEMA_VERSION}, "
                 f"found {metadata.get('schema_version')}"
@@ -421,6 +435,12 @@ def write_leaf_database(
                 for test in sorted(outcomes)
             ),
         )
+        for diag_map in diagnostics.values():
+            if diag_map.get("cbts_wheel_mismatch"):
+                connection.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES ('cbts_provenance_conflict', '1')"
+                )
+                break
         connection.commit()
     finally:
         connection.close()
@@ -453,75 +473,187 @@ def _merge_attached(connection: sqlite3.Connection) -> None:
         JOIN source.stage AS source_stage ON source_stage.id = source_process.stage_id
         JOIN main.stage AS target_stage ON target_stage.name = source_stage.name;
 
-        INSERT OR IGNORE INTO main.touch(case_stage_id, symbol_id)
-        SELECT target_case.id, target_symbol.id
-        FROM source.touch AS source_touch
-        JOIN source.case_stage AS source_case
-          ON source_case.id = source_touch.case_stage_id
-        JOIN source.stage AS source_stage ON source_stage.id = source_case.stage_id
-        JOIN main.stage AS target_stage ON target_stage.name = source_stage.name
-        JOIN main.case_stage AS target_case
-          ON target_case.test = source_case.test
-         AND target_case.stage_id = target_stage.id
-        JOIN source.symbol AS source_symbol ON source_symbol.id = source_touch.symbol_id
-        JOIN source.file AS source_file ON source_file.id = source_symbol.file_id
-        JOIN main.file AS target_file ON target_file.path = source_file.path
-        JOIN main.symbol AS target_symbol
-          ON target_symbol.file_id = target_file.id
-         AND target_symbol.qualname = source_symbol.qualname;
-
-        INSERT OR IGNORE INTO main.test_result(
-            process_id, case_stage_id, outcome
+        WITH case_map(sid, did) AS (
+            SELECT sc.id, tc.id FROM source.case_stage sc
+            JOIN source.stage ss ON ss.id = sc.stage_id JOIN main.stage ts ON ts.name = ss.name
+            JOIN main.case_stage tc ON tc.test = sc.test AND tc.stage_id = ts.id
+        ), sym_map(sid, did) AS (
+            SELECT ss.id, ts.id FROM source.symbol ss
+            JOIN source.file sf ON sf.id = ss.file_id JOIN main.file tf ON tf.path = sf.path
+            JOIN main.symbol ts ON ts.file_id = tf.id AND ts.qualname = ss.qualname
         )
-        SELECT target_process.id,
-               target_case.id,
-               source_result.outcome
-        FROM source.test_result AS source_result
-        JOIN source.process AS source_process ON source_process.id = source_result.process_id
-        JOIN source.stage AS process_stage ON process_stage.id = source_process.stage_id
-        JOIN main.stage AS target_process_stage ON target_process_stage.name = process_stage.name
-        JOIN main.process AS target_process
-          ON target_process.uid = source_process.uid
-         AND target_process.stage_id = target_process_stage.id
-        JOIN source.case_stage AS source_case
-          ON source_case.id = source_result.case_stage_id
-        JOIN source.stage AS case_stage ON case_stage.id = source_case.stage_id
-        JOIN main.stage AS target_case_stage ON target_case_stage.name = case_stage.name
-        JOIN main.case_stage AS target_case
-          ON target_case.test = source_case.test
-         AND target_case.stage_id = target_case_stage.id;
+        INSERT OR IGNORE INTO main.touch(case_stage_id, symbol_id)
+        SELECT cm.did, sm.did FROM source.touch st
+        JOIN case_map cm ON cm.sid = st.case_stage_id JOIN sym_map sm ON sm.sid = st.symbol_id;
 
+        WITH proc_map(sid, did) AS (
+            SELECT sp.id, tp.id FROM source.process sp
+            JOIN source.stage ss ON ss.id = sp.stage_id JOIN main.stage ts ON ts.name = ss.name
+            JOIN main.process tp ON tp.uid = sp.uid AND tp.stage_id = ts.id
+        ), case_map(sid, did) AS (
+            SELECT sc.id, tc.id FROM source.case_stage sc
+            JOIN source.stage ss ON ss.id = sc.stage_id JOIN main.stage ts ON ts.name = ss.name
+            JOIN main.case_stage tc ON tc.test = sc.test AND tc.stage_id = ts.id
+        )
+        INSERT OR IGNORE INTO main.test_result(process_id, case_stage_id, outcome)
+        SELECT pm.did, cm.did, sr.outcome FROM source.test_result sr
+        JOIN proc_map pm ON pm.sid = sr.process_id JOIN case_map cm ON cm.sid = sr.case_stage_id;
+
+        WITH proc_map(sid, did) AS (
+            SELECT sp.id, tp.id FROM source.process sp
+            JOIN source.stage ss ON ss.id = sp.stage_id JOIN main.stage ts ON ts.name = ss.name
+            JOIN main.process tp ON tp.uid = sp.uid AND tp.stage_id = ts.id
+        ), case_map(sid, did) AS (
+            SELECT sc.id, tc.id FROM source.case_stage sc
+            JOIN source.stage ss ON ss.id = sc.stage_id JOIN main.stage ts ON ts.name = ss.name
+            JOIN main.case_stage tc ON tc.test = sc.test AND tc.stage_id = ts.id
+        )
         INSERT OR IGNORE INTO main.taint(process_id, case_stage_id, kind, reason)
-        SELECT target_process.id,
-               target_case.id,
-               source_taint.kind,
-               source_taint.reason
-        FROM source.taint AS source_taint
-        JOIN source.process AS source_process ON source_process.id = source_taint.process_id
-        JOIN source.stage AS process_stage ON process_stage.id = source_process.stage_id
-        JOIN main.stage AS target_process_stage ON target_process_stage.name = process_stage.name
-        JOIN main.process AS target_process
-          ON target_process.uid = source_process.uid
-         AND target_process.stage_id = target_process_stage.id
-        JOIN source.case_stage AS source_case
-          ON source_case.id = source_taint.case_stage_id
-        JOIN source.stage AS case_stage ON case_stage.id = source_case.stage_id
-        JOIN main.stage AS target_case_stage ON target_case_stage.name = case_stage.name
-        JOIN main.case_stage AS target_case
-          ON target_case.test = source_case.test
-         AND target_case.stage_id = target_case_stage.id;
+        SELECT pm.did, cm.did, st.kind, st.reason FROM source.taint st
+        JOIN proc_map pm ON pm.sid = st.process_id JOIN case_map cm ON cm.sid = st.case_stage_id;
 
-        INSERT OR IGNORE INTO main.process_diagnostic(process_id, key, value)
-        SELECT target_process.id,
-               source_diagnostic.key,
-               source_diagnostic.value
-        FROM source.process_diagnostic AS source_diagnostic
-        JOIN source.process AS source_process ON source_process.id = source_diagnostic.process_id
-        JOIN source.stage AS process_stage ON process_stage.id = source_process.stage_id
-        JOIN main.stage AS target_process_stage ON target_process_stage.name = process_stage.name
-        JOIN main.process AS target_process
-          ON target_process.uid = source_process.uid
-         AND target_process.stage_id = target_process_stage.id;
+        INSERT INTO main.process_diagnostic(process_id, key, value)
+        SELECT tp.id, 'cbts_torch_failed', '1' FROM source.process sp
+        JOIN source.stage ss ON ss.id = sp.stage_id
+        JOIN main.stage ts ON ts.name = ss.name JOIN main.process tp ON tp.uid = sp.uid AND tp.stage_id = ts.id
+        WHERE ss.name NOT LIKE 'CPU-%'
+          AND sp.uid NOT LIKE '%/cbts_native_spool/%'
+          AND (
+              (
+                  EXISTS (SELECT 1 FROM source.process_diagnostic st_i
+                          WHERE st_i.process_id = sp.id AND st_i.key = 'cbts_torch_imported' AND st_i.value = '1')
+                  AND NOT EXISTS (SELECT 1 FROM source.process_diagnostic st_p
+                                  WHERE st_p.process_id = sp.id AND st_p.key = 'cbts_torch_probe' AND st_p.value = '1')
+              )
+              OR (
+                  EXISTS (SELECT 1 FROM main.process_diagnostic mt_i
+                          WHERE mt_i.process_id = tp.id AND mt_i.key = 'cbts_torch_imported' AND mt_i.value = '1')
+                  AND NOT EXISTS (SELECT 1 FROM main.process_diagnostic mt_p
+                                  WHERE mt_p.process_id = tp.id AND mt_p.key = 'cbts_torch_probe' AND mt_p.value = '1')
+              )
+              OR (
+                  EXISTS (SELECT 1 FROM source.process_diagnostic sf
+                          WHERE sf.process_id = sp.id AND sf.key = 'cbts_native_final' AND sf.value = '1')
+                  AND EXISTS (SELECT 1 FROM main.process_diagnostic mf
+                              WHERE mf.process_id = tp.id AND mf.key = 'cbts_native_final' AND mf.value = '1')
+                  AND (
+                      NOT (
+                          EXISTS (SELECT 1 FROM source.process_diagnostic sv
+                                  WHERE sv.process_id = sp.id AND sv.key = 'cbts_final_verdict')
+                          OR EXISTS (
+                              SELECT 1 FROM source.process_diagnostic si0
+                              WHERE si0.process_id = sp.id AND si0.key = 'cbts_torch_imported' AND si0.value = '0'
+                          )
+                          OR (
+                              EXISTS (SELECT 1 FROM source.process_diagnostic sp1
+                                      WHERE sp1.process_id = sp.id AND sp1.key = 'cbts_torch_probe' AND sp1.value = '1')
+                              AND EXISTS (SELECT 1 FROM source.process_diagnostic si1
+                                          WHERE si1.process_id = sp.id AND si1.key = 'cbts_torch_imported')
+                          )
+                      )
+                      OR NOT (
+                          EXISTS (SELECT 1 FROM main.process_diagnostic mv
+                                  WHERE mv.process_id = tp.id AND mv.key = 'cbts_final_verdict')
+                          OR EXISTS (
+                              SELECT 1 FROM main.process_diagnostic mi0
+                              WHERE mi0.process_id = tp.id AND mi0.key = 'cbts_torch_imported' AND mi0.value = '0'
+                          )
+                          OR (
+                              EXISTS (SELECT 1 FROM main.process_diagnostic mp1
+                                      WHERE mp1.process_id = tp.id AND mp1.key = 'cbts_torch_probe' AND mp1.value = '1')
+                              AND EXISTS (SELECT 1 FROM main.process_diagnostic mi1
+                                          WHERE mi1.process_id = tp.id AND mi1.key = 'cbts_torch_imported')
+                          )
+                      )
+                      OR NOT (
+                          EXISTS (SELECT 1 FROM source.process_diagnostic scv
+                                  WHERE scv.process_id = sp.id AND scv.key = 'cbts_final_verdict')
+                          OR (
+                              EXISTS (SELECT 1 FROM source.process_diagnostic scp
+                                      WHERE scp.process_id = sp.id AND scp.key = 'cbts_cuda_probe' AND scp.value = '1')
+                              AND EXISTS (SELECT 1 FROM source.process_diagnostic scd
+                                          WHERE scd.process_id = sp.id AND scd.key = 'cbts_cuda_dlsym')
+                          )
+                      )
+                      OR NOT (
+                          EXISTS (SELECT 1 FROM main.process_diagnostic mcv
+                                  WHERE mcv.process_id = tp.id AND mcv.key = 'cbts_final_verdict')
+                          OR (
+                              EXISTS (SELECT 1 FROM main.process_diagnostic mcp
+                                      WHERE mcp.process_id = tp.id AND mcp.key = 'cbts_cuda_probe' AND mcp.value = '1')
+                              AND EXISTS (SELECT 1 FROM main.process_diagnostic mcd
+                                          WHERE mcd.process_id = tp.id AND mcd.key = 'cbts_cuda_dlsym')
+                          )
+                      )
+                  )
+              )
+          )
+        ON CONFLICT(process_id, key) DO UPDATE SET value = '1';
+
+        DELETE FROM main.process_diagnostic
+        WHERE key IN (
+            'cbts_cuda_probe', 'cbts_cuda_dlsym', 'cbts_dlsym_hook',
+            'cbts_torch_imported', 'cbts_torch_probe', 'cbts_final_verdict'
+        )
+          AND NOT (key IN ('cbts_cuda_probe', 'cbts_cuda_dlsym', 'cbts_dlsym_hook') AND value = '0')
+          AND NOT (key = 'cbts_torch_imported' AND value = '1')
+          AND NOT (
+              key = 'cbts_torch_probe' AND value = '0'
+              AND EXISTS (SELECT 1 FROM main.process_diagnostic mt0
+                          WHERE mt0.process_id = main.process_diagnostic.process_id
+                            AND mt0.key = 'cbts_torch_imported' AND mt0.value = '1')
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM main.process_diagnostic md
+              WHERE md.process_id = main.process_diagnostic.process_id
+                AND md.key = 'cbts_native_final' AND md.value = '1'
+          )
+          AND process_id IN (
+              SELECT tp.id FROM source.process_diagnostic sd
+              JOIN source.process sp ON sp.id = sd.process_id JOIN source.stage ss ON ss.id = sp.stage_id
+              JOIN main.stage ts ON ts.name = ss.name JOIN main.process tp ON tp.uid = sp.uid AND tp.stage_id = ts.id
+              WHERE sd.key = 'cbts_native_final' AND sd.value = '1'
+          );
+
+        INSERT INTO main.process_diagnostic(process_id, key, value)
+        SELECT tp.id, sd.key, sd.value FROM source.process_diagnostic sd
+        JOIN source.process sp ON sp.id = sd.process_id JOIN source.stage ss ON ss.id = sp.stage_id
+        JOIN main.stage ts ON ts.name = ss.name JOIN main.process tp ON tp.uid = sp.uid AND tp.stage_id = ts.id
+        WHERE sd.key NOT IN (
+            'cbts_cuda_probe', 'cbts_cuda_dlsym', 'cbts_dlsym_hook',
+            'cbts_torch_imported', 'cbts_torch_probe', 'cbts_final_verdict'
+        )
+           OR (sd.key IN ('cbts_cuda_probe', 'cbts_cuda_dlsym', 'cbts_dlsym_hook') AND sd.value = '0')
+           OR (sd.key = 'cbts_torch_imported' AND sd.value = '1')
+           OR (
+               sd.key = 'cbts_torch_probe' AND sd.value = '0'
+               AND EXISTS (SELECT 1 FROM source.process_diagnostic st0
+                           WHERE st0.process_id = sp.id AND st0.key = 'cbts_torch_imported' AND st0.value = '1')
+           )
+           OR EXISTS (SELECT 1 FROM source.process_diagnostic sf
+                      WHERE sf.process_id = sp.id AND sf.key = 'cbts_native_final' AND sf.value = '1')
+           OR NOT EXISTS (SELECT 1 FROM main.process_diagnostic mf
+                          WHERE mf.process_id = tp.id AND mf.key = 'cbts_native_final' AND mf.value = '1')
+        ON CONFLICT(process_id, key) DO UPDATE SET value = CASE
+            WHEN excluded.key = 'cbts_expected_mpi_workers'
+                 AND (process_diagnostic.value = 'unknown' OR excluded.value = 'unknown') THEN 'unknown'
+            WHEN excluded.key = 'cbts_final_verdict' THEN json_object(
+                'cuda', CASE WHEN json_extract(process_diagnostic.value, '$.cuda') = '1'
+                              AND json_extract(excluded.value, '$.cuda') = '1' THEN '1' ELSE '0' END,
+                'dlsym', CASE WHEN json_extract(process_diagnostic.value, '$.dlsym') = '1'
+                               AND json_extract(excluded.value, '$.dlsym') = '1' THEN '1' ELSE '0' END,
+                'torch_fail', CASE WHEN json_extract(process_diagnostic.value, '$.torch_fail') = '1'
+                                    OR json_extract(excluded.value, '$.torch_fail') = '1' THEN '1' ELSE '0' END,
+                'torch_imp', CASE WHEN json_extract(process_diagnostic.value, '$.torch_imp') = '1'
+                                   OR json_extract(excluded.value, '$.torch_imp') = '1' THEN '1' ELSE '0' END,
+                'torch_probe', CASE WHEN json_extract(process_diagnostic.value, '$.torch_probe') = '1'
+                                     AND json_extract(excluded.value, '$.torch_probe') = '1' THEN '1' ELSE '0' END)
+            WHEN excluded.key IN ('cbts_torch_imported', 'cbts_torch_failed')
+                 AND (process_diagnostic.value = '1' OR excluded.value = '1') THEN '1'
+            WHEN excluded.key NOT IN ('cbts_torch_imported', 'cbts_torch_failed')
+                 AND (process_diagnostic.value = '0' OR excluded.value = '0') THEN '0'
+            ELSE excluded.value
+        END;
         """
     )
 
@@ -531,6 +663,7 @@ def merge_databases(
     output_path: str | os.PathLike[str],
     *,
     query_indexes: bool = True,
+    allow_uncommitted_with_commit: Optional[str] = None,
 ) -> sqlite3.Connection:
     """Union compact inputs into a compact output and return its open connection."""
     input_paths = [Path(path).resolve() for path in inputs]
@@ -542,9 +675,46 @@ def merge_databases(
         raise ValueError(f"output database is also an input: {output}")
     connection = _new_database(output)
     try:
+        saw_reduced = saw_spool_only = saw_diag_only = saw_conflict = saw_committed = (
+            saw_uncommitted
+        ) = False
+        reduced_commits: set[str] = set()
         for input_path in input_paths:
             connection.execute("ATTACH DATABASE ? AS source", (read_only_uri(input_path),))
             try:
+                smeta = {
+                    str(k): str(v)
+                    for k, v in connection.execute("SELECT key, value FROM source.meta")
+                    if v is not None
+                }
+                has_ns = (
+                    connection.execute(
+                        "SELECT 1 FROM source.symbol WHERE qualname IN ('<native>', "
+                        "'<native_meta>', '<native_report_only>') "
+                        "UNION ALL SELECT 1 FROM source.process WHERE uid LIKE '%/cbts_native_spool/%' LIMIT 1"
+                    ).fetchone()
+                    is not None
+                )
+                c_sha = smeta.get("commit", "").strip().lower()
+                if (_REDUCED_META_KEYS & set(smeta)) or has_ns:
+                    saw_reduced = True
+                    is_sp, is_dg = (
+                        smeta.get("spool_only") == "1",
+                        smeta.get("diagnostic_only") == "1",
+                    )
+                    saw_spool_only, saw_diag_only = saw_spool_only or is_sp, saw_diag_only or is_dg
+                    if smeta.get("cbts_provenance_conflict") == "1" or (
+                        not c_sha and not is_sp and not is_dg
+                    ):
+                        saw_conflict = True
+                    elif c_sha:
+                        saw_committed = True
+                        reduced_commits.add(c_sha)
+                elif c_sha:
+                    saw_committed = True
+                    reduced_commits.add(c_sha)
+                else:
+                    saw_uncommitted = True
                 _merge_attached(connection)
                 connection.commit()
             except sqlite3.Error:
@@ -552,6 +722,35 @@ def merge_databases(
                 raise
             finally:
                 connection.execute("DETACH DATABASE source")
+        mixed_uncommitted = (
+            saw_committed
+            and saw_uncommitted
+            and (
+                not allow_uncommitted_with_commit
+                or reduced_commits != {allow_uncommitted_with_commit.strip().lower()}
+            )
+        )
+        if saw_reduced or mixed_uncommitted:
+            has_conf = (
+                saw_conflict
+                or mixed_uncommitted
+                or len(reduced_commits) > 1
+                or (saw_diag_only and bool(reduced_commits))
+                or (not saw_spool_only and not saw_diag_only and len(reduced_commits) != 1)
+            )
+            prov: list[tuple[str, str]] = [("cbts_reduced", "1")]
+            if saw_spool_only:
+                prov.append(("spool_only", "1"))
+            if has_conf or saw_diag_only:
+                connection.execute("DELETE FROM main.meta WHERE key = 'commit'")
+                prov.append(("diagnostic_only", "1"))
+                if has_conf:
+                    prov.append(("cbts_provenance_conflict", "1"))
+            elif len(reduced_commits) == 1 and not saw_spool_only:
+                prov.append(("commit", next(iter(reduced_commits))))
+            connection.executemany(
+                "INSERT OR REPLACE INTO main.meta(key, value) VALUES (?, ?)", prov
+            )
         if query_indexes:
             create_query_indexes(connection)
         connection.commit()

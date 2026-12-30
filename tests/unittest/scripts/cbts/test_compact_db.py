@@ -25,6 +25,7 @@ __extra_import_path__ = ["~/jenkins/scripts/cbts"]
 from cbts.command.coverage.collection import pystart_report
 from cbts.command.coverage.collection.pystart_report import merge_to_sqlite
 from cbts.coverage.collection.compact_db import (
+    SCHEMA_VERSION,
     merge_databases,
     validate_database,
     write_leaf_database,
@@ -429,7 +430,7 @@ class CompactDatabaseTest(unittest.TestCase):
             self.assertEqual(_rows(duplicated, "SELECT COUNT(*) FROM process"), [(3,)])
 
             with TouchDB.open(duplicated) as database:
-                self.assertEqual(database.schema_version(), "5")
+                self.assertEqual(database.schema_version(), SCHEMA_VERSION)
                 self.assertEqual(database.known_tests(), {x86_test, sbsa_test})
                 self.assertEqual(
                     database.known_by_stage(),
@@ -500,7 +501,7 @@ class TaintScopeTest(unittest.TestCase):
             outcomes={test: "passed" for test in self._TOUCHES},
             taints=taints,
         )
-        merge_databases([leaf], merged)
+        merge_databases([leaf], merged).close()
         return _rows(merged, "SELECT test, tainted FROM test_case_meta ORDER BY test")
 
     def test_a_named_test_taints_only_that_test(self):
@@ -563,7 +564,7 @@ class ProcessDiagnosticTest(unittest.TestCase):
                     }
                 },
             )
-            merge_databases([leaf], merged)
+            merge_databases([leaf], merged).close()
             self.assertEqual(
                 _rows(
                     merged,
@@ -615,7 +616,7 @@ class ProcessDiagnosticTest(unittest.TestCase):
                     )
                 ],
             )
-            merge_databases([leaf], merged)
+            merge_databases([leaf], merged).close()
             self.assertEqual(
                 _rows(
                     merged,
@@ -656,7 +657,7 @@ class ProcessDiagnosticTest(unittest.TestCase):
                 touches=self._TOUCHES,
                 outcomes={test: "passed" for test in self._TOUCHES},
             )
-            merge_databases([leaf_a, leaf_b], merged)
+            merge_databases([leaf_a, leaf_b], merged).close()
             self.assertEqual(
                 _rows(
                     merged,

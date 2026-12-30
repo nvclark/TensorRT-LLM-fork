@@ -41,15 +41,28 @@ _MPI_POOL_WORKER_MODULE = "mpi4py.futures.server"
 _OPTIONS_WITH_ARGUMENT = frozenset(("-W", "-X", "--check-hash-based-pycs"))
 
 
-def launch_target() -> tuple[Optional[str], Optional[str]]:
-    """How this interpreter was started, as ``(module, script_path)``.
+_RAY_DAEMON_EXES = {"ray", "raylet", "gcs_server", "plasma_store_server"}
 
-    Exactly one is set: ``module`` for ``-m pkg.mod``, ``script_path`` for a
-    script or console-script path. Both are ``None`` for ``-c`` and for a bare
-    REPL. Parsing stops at the launch target, so a program's own arguments can
-    never be mistaken for the interpreter's.
-    """
-    argv = list(getattr(sys, "orig_argv", sys.argv) or [""])[1:]
+
+def _is_build_tool_exe(name: str) -> bool:
+    bn = os.path.basename(name).lower()
+    return bn in {"cmake", "ninja", "ninja-build", "meson"} or (
+        bn.startswith("pip") and (bn == "pip" or all(c.isdigit() or c == "." for c in bn[3:]))
+    )
+
+
+def launch_target(argv_override: Optional[list[str]] = None) -> tuple[Optional[str], Optional[str]]:
+    """Return ``(module, script_path)`` for how this interpreter was started."""
+    raw_av = (
+        argv_override
+        if argv_override is not None
+        else list(getattr(sys, "orig_argv", sys.argv) or [""])
+    )
+    if raw_av and (
+        _is_build_tool_exe(raw_av[0]) or os.path.basename(raw_av[0]).lower() in _RAY_DAEMON_EXES
+    ):
+        return None, raw_av[0]
+    argv = list(raw_av)[1:]
     index = 0
     while index < len(argv):
         token = argv[index]
@@ -67,31 +80,22 @@ def launch_target() -> tuple[Optional[str], Optional[str]]:
     return None, None
 
 
-def is_dependency_build_process() -> bool:
+def is_dependency_build_process(argv_override: Optional[list[str]] = None) -> bool:
     """Return True for pip / setuptools / native build-tool processes, which opt the subtree out.
 
     These are spawned by pip and the PEP 517 backend rather than by our own code, so there is
     nobody to hand them an explicit role; the launch target is the available signal.
     """
-    module, script = launch_target()
+    module, script = launch_target(argv_override)
     if module is not None:
         return module.split(".", 1)[0] in {"pip", "build", "pyproject_hooks", "setuptools"}
     if script is None:
         return False
     script = os.path.basename(script).lower()
-    return script in {
-        "pip",
-        "pip3",
-        "cmake",
-        "ninja",
-        "ninja-build",
-        "meson",
-        "setup.py",
-        "_in_process.py",
-    }
+    return _is_build_tool_exe(script) or script in {"setup.py", "_in_process.py"}
 
 
-def is_ray_infra_process() -> bool:
+def is_ray_infra_process(argv_override: Optional[list[str]] = None) -> bool:
     """Return True for Ray infrastructure / worker processes, which opt the subtree out.
 
     The Ray stage (TLLM_DISABLE_MPI=1) nests Ray under mpi4py pool workers: each pool worker
@@ -109,7 +113,7 @@ def is_ray_infra_process() -> bool:
     raylet spawns these, not our own code, so there is nobody to hand them an explicit role;
     the launch target is the available signal.
     """
-    module, script = launch_target()
+    module, script = launch_target(argv_override)
     if module is not None:
         # Dotted-prefix match over the module namespace, so e.g.
         # ray.autoscaler._private.monitor is covered without matching a path that
@@ -119,7 +123,12 @@ def is_ray_infra_process() -> bool:
         )
     if script is None:
         return False
-    if os.path.basename(script) in {"default_worker.py", "setup_worker.py"}:
+    if os.path.basename(script).lower() in _RAY_DAEMON_EXES | {
+        "default_worker.py",
+        "setup_worker.py",
+        "log_monitor.py",
+        "dashboard.py",
+    }:
         return True
     parts = os.path.normpath(script).split(os.sep)
     return parts[-5:] == ["ray", "_private", "runtime_env", "agent", "main.py"]

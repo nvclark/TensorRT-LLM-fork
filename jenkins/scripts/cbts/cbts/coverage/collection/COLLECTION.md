@@ -168,6 +168,8 @@ These rows describe execution, not every test that depends on a shared fixture. 
 | Multi-node stages                              | excluded; the channel design is single-producer, so a multi-node stage would need its address published somewhere shared                                  |
 | A channel failure inside an inner-pytest batch | `test_unittests_v2` has no `cbts_plugin` (§3's `inner_pytest` row), so nothing records a taint if a subscriber it spawns falls behind                      |
 
+In native mode, in-place single-node CUDA Graph updates (`cudaGraphExecKernelNodeSetParams` / `cudaGraphExecNodeSetParams` / `cudaGraphExecChildGraphNodeSetParams`) demote previously bound kernels on that `cudaGraphExec_t` to retention-only `cuda_kernel_meta:` (`<native_meta>`) entries while recording the replacement kernel as `<native>` until full `cudaGraphExecUpdate` or destruction.
+
 ---
 
 ## 6. The completeness signal the data carries

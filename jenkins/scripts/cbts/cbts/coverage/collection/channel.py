@@ -179,6 +179,21 @@ _DEFAULT_JOIN_TIMEOUT = 2.0
 _SEND_TIMEOUT = 2.0
 
 
+def _unix_sock_op(op: Callable[[str], object], address: str) -> None:
+    """Execute `bind`/`connect` on `address`, routing over `/proc/self/fd` if >103 bytes."""
+    if len(os.fsencode(address)) >= 104 and os.path.isdir("/proc/self/fd"):
+        parent = os.path.dirname(os.path.abspath(address)) or "."
+        base = os.path.basename(address)
+        if base and os.path.isdir(parent):
+            dir_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                op(f"/proc/self/fd/{dir_fd}/{base}")
+                return
+            finally:
+                os.close(dir_fd)
+    op(address)
+
+
 def default_address() -> str:
     """A fresh address for a producer in this process."""
     return os.path.join(_SOCKET_DIR, f"ctx-{os.getpid()}.sock")
@@ -232,10 +247,25 @@ def _escape_frame_key(text: str) -> str:
     return _escape_frame_value(text).replace(" ", "\\s").replace("\t", "\\t")
 
 
+_ACTIVE_SERVERS: list[object] = []
+
+
+def all_active_subscriber_pids() -> set[int]:
+    import weakref
+
+    pids: set[int] = set()
+    for ref in list(_ACTIVE_SERVERS):
+        if isinstance(ref, weakref.ReferenceType) and (srv := ref()) is not None:
+            pids |= srv.active_subscriber_pids()
+    return pids
+
+
 class ContextServer:
     """Producer: owns the current context, broadcasts changes, collects acknowledgements."""
 
     def __init__(self, address: str) -> None:
+        import weakref
+
         self.address = address
         self._lock = threading.Lock()
         # Signalled whenever an acknowledgement lands or a subscriber leaves.
@@ -263,6 +293,38 @@ class ContextServer:
         self._wake_r: Optional[socket.socket] = None
         self._wake_w: Optional[socket.socket] = None
         self._thread: Optional[threading.Thread] = None
+        self._peer_pids: dict[socket.socket, int] = {}
+        _ACTIVE_SERVERS[:] = [
+            r for r in _ACTIVE_SERVERS if isinstance(r, weakref.ReferenceType) and r() is not None
+        ]
+        _ACTIVE_SERVERS.append(weakref.ref(self))
+
+    def active_subscriber_pids(self) -> set[int]:
+        out: set[int] = set()
+        with self._lock:
+            out |= set(self._peer_pids.values())
+            uids = list(self._identity.values())
+        for uid in uids:
+            if ".pid" in uid:
+                tail = uid.rsplit(".pid", 1)[-1]
+                if tail.isdigit():
+                    out.add(int(tail))
+        q = list(out)
+        while q:
+            cur = q.pop()
+            try:
+                for tid in os.listdir(f"/proc/{cur}/task"):
+                    try:
+                        with open(f"/proc/{cur}/task/{tid}/children", encoding="ascii") as fp:
+                            for tok in fp.read().split():
+                                if tok.isdigit() and (cp := int(tok)) not in out:
+                                    out.add(cp)
+                                    q.append(cp)
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+        return out
 
     @classmethod
     def start(cls, address: Optional[str] = None) -> "ContextServer":
@@ -276,7 +338,7 @@ class ContextServer:
             except FileNotFoundError:
                 pass
             listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            listener.bind(address)
+            _unix_sock_op(listener.bind, address)
             listener.listen(128)
             shutil.rmtree(server._ticket_dir, ignore_errors=True)
             os.makedirs(server._ticket_dir, mode=0o700, exist_ok=True)
@@ -323,6 +385,17 @@ class ContextServer:
                 return
             self._acked[conn] = 0
             self._buffers[conn] = b""
+            try:
+                import struct
+
+                raw_cred = conn.getsockopt(
+                    socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")
+                )
+                peer_pid = struct.unpack("3i", raw_cred)[0]
+                if peer_pid > 0:
+                    self._peer_pids[conn] = peer_pid
+            except (OSError, AttributeError):
+                pass
             self._next_ticket += 1
             ticket_path = os.path.join(self._ticket_dir, str(self._next_ticket))
             self._tickets[conn] = ticket_path
@@ -444,6 +517,7 @@ class ContextServer:
         self._diag.pop(conn, None)
         self._left.discard(conn)
         self._tickets.pop(conn, None)
+        self._peer_pids.pop(conn, None)
 
     def _confirmed_dead(self, conn: socket.socket) -> bool:
         """True only when ``conn``'s ticket is unheld.
@@ -626,6 +700,9 @@ class ContextSubscriber:
         self._buffer = b""
         self._thread: Optional[threading.Thread] = None
         self._ticket_fh: Optional[object] = None
+        self._owner_pid = os.getpid()
+        self._initial_ready = False
+        self._closed_locally = False
 
     @classmethod
     def subscribe(
@@ -665,7 +742,7 @@ class ContextSubscriber:
         conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         conn.settimeout(timeout)
         try:
-            conn.connect(address)
+            _unix_sock_op(conn.connect, address)
         except OSError as exc:
             conn.close()
             # Reached only when an address was announced, so nothing listening is a
@@ -679,9 +756,21 @@ class ContextSubscriber:
                 safe_value = _escape_frame_value(value)
                 _send(conn, f"{_DIAGNOSTIC} {safe_key} {safe_value}")
         subscriber = cls(conn, on_context, on_stop, on_flush)
-        if not subscriber._pump(block=True):
+        deadline = time.monotonic() + timeout
+        try:
+            while not subscriber._initial_ready:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("timed out waiting for initial context frame")
+                conn.settimeout(remaining)
+                if not subscriber._pump(block=True, raise_on_error=True):
+                    conn.close()
+                    return None
+        except OSError as exc:
             conn.close()
-            return None
+            raise ChannelError(
+                f"could not receive initial context from the channel at {address}"
+            ) from exc
         conn.settimeout(None)
         subscriber._thread = threading.Thread(
             target=subscriber._run, daemon=True, name="cbts-context-subscriber"
@@ -689,16 +778,23 @@ class ContextSubscriber:
         subscriber._thread.start()
         return subscriber
 
-    def _pump(self, block: bool = False) -> bool:
+    def _pump(self, block: bool = False, *, raise_on_error: bool = False) -> bool:
         """Read one chunk and dispatch its frames; False once the channel is finished."""
         try:
             chunk = self._conn.recv(4096)
         except OSError as exc:
+            if self._closed_locally:
+                return False
+            if raise_on_error:
+                raise
             _report_unexpected("lost the context channel", exc)
             return False
         if not chunk:
-            # The producer exited without a STOP; treat it as one so coverage is saved.
-            self._on_stop()
+            if not self._closed_locally:
+                if not self._initial_ready and raise_on_error:
+                    raise ChannelError("context channel closed before initial frame")
+                # The producer exited without a STOP; treat it as one so coverage is saved.
+                self._on_stop()
             return False
         self._buffer, frames = _frames(self._buffer, chunk)
         for frame in frames:
@@ -709,6 +805,7 @@ class ContextSubscriber:
             sequence, _, nodeid = payload.partition(" ")
             if kind == _CONTEXT:
                 self._on_context(nodeid)
+                self._initial_ready = True
                 # Flush before ACK-ing: once the producer sees this ACK it may conclude
                 # the superseded test is durably recorded (see ``TAINT_SUBSCRIBER_DEAD``,
                 # which trusts everything before the current context), so that has to be
@@ -716,6 +813,7 @@ class ContextSubscriber:
                 if self._on_flush is not None:
                     self._on_flush()
             elif kind == _STOP:
+                self._initial_ready = True
                 self._on_stop()
                 _send(self._conn, f"{_ACK} {sequence}")
                 return False
@@ -747,6 +845,14 @@ class ContextSubscriber:
 
     def close(self) -> None:
         """Leave the channel normally, waking our own reader and signalling EOF to the producer."""
+        self._closed_locally = True
+        if os.getpid() != self._owner_pid:
+            # Forked child exit must never send LEAVE or shutdown the parent's shared socket.
+            try:
+                self._conn.close()
+            except OSError:
+                pass
+            return
         _send(self._conn, _LEAVE)
         try:
             self._conn.shutdown(socket.SHUT_RDWR)

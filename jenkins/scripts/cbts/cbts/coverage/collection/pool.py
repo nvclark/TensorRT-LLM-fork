@@ -95,14 +95,61 @@ def _install_pool_env_patch() -> bool:
         # must never be able to prevent a pool from being built.
         try:
             address = os.environ.get(ADDRESS_ENV, "").strip()
+            worker_env = dict(kwargs.get("env") or {})
+            worker_env["CBTS_MPI_WORKER"] = "1"
             if address:
                 # Merged, not replaced: the product passes its own env_overrides here.
-                worker_env = dict(kwargs.get("env") or {})
                 worker_env.setdefault(ADDRESS_ENV, address)
-                kwargs["env"] = worker_env
+            kwargs["env"] = worker_env
         except Exception as exc:
             _report_pool_env_unavailable(exc)
-        return init(self, *args, **kwargs)
+        res = init(self, *args, **kwargs)
+        with contextlib.suppress(Exception):
+            exp_n = 0
+            for cand in (
+                args[0] if args else kwargs.get("max_workers"),
+                getattr(self, "_max_workers", None),
+                os.environ.get("MPI4PY_FUTURES_MAX_WORKERS"),
+            ):
+                if not isinstance(cand, bool) and cand is not None:
+                    with contextlib.suppress(ValueError, TypeError):
+                        if (iv := int(cand)) > 0:
+                            exp_n = iv
+                            break
+            if exp_n <= 0:
+                with contextlib.suppress(Exception):
+                    from mpi4py import MPI
+
+                    sz, u_fn = (
+                        int(MPI.COMM_WORLD.Get_size()),
+                        getattr(MPI.COMM_WORLD, "Get_attr", None),
+                    )
+                    u_raw = (
+                        u_fn(getattr(MPI, "UNIVERSE_SIZE", 0))
+                        if (sz == 1 and callable(u_fn))
+                        else None
+                    )
+                    exp_n = (
+                        sz - 1
+                        if sz > 1
+                        else (
+                            u_sz
+                            if (
+                                u_raw is not None
+                                and not isinstance(u_raw, bool)
+                                and (u_sz := int(u_raw)) > 1
+                            )
+                            else int(sz == 1)
+                        )
+                    )
+            hooks.active.record_process_diagnostics(
+                {
+                    "__cbts_self__": {
+                        "cbts_expected_mpi_workers": str(exp_n) if exp_n > 0 else "unknown"
+                    }
+                }
+            )
+        return res
 
     setattr(_patched_init, _POOL_PATCHED_MARKER, True)
     MPIPoolExecutor.__init__ = _patched_init

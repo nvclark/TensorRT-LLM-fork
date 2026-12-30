@@ -35,7 +35,7 @@ Full HTML remains available on demand:
 ```bash
 PYTHONPATH=jenkins/scripts/cbts python3 -m cbts.command coverage collection pystart-report \
   --glob='.cbtscov.*.sqlite' --out-sqlite=cbts_touchmap.sqlite \
-  --out-dir=cbts_report --source-root=. --full-html
+  --out-dir=cbts_report --source-root=. --allow-unrostered-stages --full-html
 ```
 
 The post-merge coverage stage retains its ten-minute timeout; early architecture uploads retain
@@ -62,7 +62,7 @@ machinery / pytest actually load by bare name live outside the `cbts` package, i
 | `hooks.py` | Explicit callback registry the bootstrap installs into when active, so peers (the pool patch, the pytest plugin) can call back without importing the guest-injected `sitecustomize` module. |
 | `import_watch.py` | The generic meta-path import-completion watcher (run a callback once a named module finishes executing), used by the bootstrap to install the pool patch as `mpi4py.futures` finishes importing, and to patch `_sync_set_data` as `mpi4py.futures._lib` finishes importing. |
 | `process_roles.py` | Generic launch-target detection: opts pip/cmake/ninja/Ray-infra subtrees out of instrumentation, and identifies an `mpi4py.futures` pool worker so only that process type defers activation. |
-| `../../command/coverage/collection/pystart_report.py` | The CLI (`cbts.command coverage collection pystart-report`): unions compact databases and emits `--out-sqlite` (the selector artifact), `--out-dir` (a summary; add `--full-html` for per-file pages) and `--out-json` (the full `test -> [file::qualname]` map). |
+| `../../command/coverage/collection/pystart_report.py` | The CLI (`cbts.command coverage collection pystart-report`): unions compact databases (fusing `file-v3` native build graphs when supplied) and emits `--out-sqlite` (the selector artifact), `--out-dir` (a summary; add `--full-html` for per-file pages) and `--out-json` (the full `test -> [file::qualname]` map). |
 | `toolchain_probe.py`, `../../command/coverage/collection/toolchain_probe.py` | Dynamic toolchain ABI & repository coupling probe (`cbts.command coverage collection toolchain-probe`): compiles C++/CUDA canary translation units with the active toolchain and scans the repository to generate a versioned JSON fact profile (`cbts-toolchain-facts-v1`) decoupling clone suffixes, `.init_array`/NVCC stub conventions, external namespaces, `CUDADriverWrapper` consumer prefixes, and source-reading unit tests. |
 | `native_build_graph.py`, `../../command/coverage/collection/native_build_graph.py` | Post-merge C/C++/CUDA build-graph extractor (`cbts.command coverage collection native-build-graph`): prepares the CMake `codemodel-v2` query and combines `codemodel-v2` (`backtraceGraph.files` target cones), `ninja -t deps`, in-process `libzstd.so.1` `.cubin.tar.zst` decompression, and parallel ELF `.o`/precompiled `.a`/`.so`/`.cubin` extraction (`STT_FUNC`/`STT_GNU_IFUNC`, sub-TU `<obj>#<sym>` + `<sym>#`/`<poly>#`/`<dlsym>#` hubs, dynamic `so_sym:` intersection, iterative Tarjan SCC bitmasks, `_ZTI` inheritance, non-COMDAT `STB_WEAK` hooks, and `.init_array` direct/indirect constructors) into interned `native-build-graph-v3` `.json.gz` without changing compiler flags. |
 | `coveragerc.template`, `make_coveragerc.sh` | The runtime rcfile: `[run] source`, `include` and `data_file`, with `@...@` placeholders substituted into `$JOB_WORKSPACE/.coveragerc`. |
@@ -300,7 +300,7 @@ For a coverage-rate report, pass the checkout as `--source-root`. The report rea
 from the same template as the collector, so its denominator covers the same library, examples,
 scripts, test_common and conftest scope.
 
-Every database uses schema version 5. `case_stage` stores a bare test ID beside its stage ID, and
+New databases use schema version 6 (the reducer and `TouchDB` accept schema versions 5 and 6, and native fusion records `native_schema = "file-v3"`). `case_stage` stores a bare test ID beside its stage ID, and
 logical views reconstruct the selector's `<stage>/<test>` key. Integer IDs are local to a database,
 so the reducer resolves stage names, test IDs, file paths, qualnames and process UIDs when merging.
 `touch_rows`, `taint_rows` and `test_case_meta` expose the reconstructed logical rows.

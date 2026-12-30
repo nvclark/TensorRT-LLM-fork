@@ -138,6 +138,9 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:  # n
     del session, exitstatus
     global _server
     try:
+        os.environ.pop("CBTS_TEST_ID", None)
+        with contextlib.suppress(Exception):
+            hooks.active.switch_test_context(None)
         if _server is None:
             # Stage-scoped and both kinds: with no channel, every process spent the
             # session on its spawn context, so every test may hold another test's rows
@@ -163,9 +166,9 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:  # n
                 hooks.active.record_process_diagnostics(diagnostics)
             _server = None
         # Every outcome is recorded by now: pytest_runtest_makereport runs for each
-        # test before this hook. Saving here puts the session's whole record --
-        # touches, outcomes and taints -- on disk without depending on the atexit
-        # save being reached, which a hard exit would skip.
+        # test before this hook. Checkpoint-saving here puts Python touches, outcomes,
+        # and taints on disk before teardown while keeping native capture open until
+        # process exit (`atexit` seals `final=True`).
         hooks.active.flush_coverage()
     except Exception as exc:
         safe_print(f"[cbts] session teardown failed: {exc!r}")
